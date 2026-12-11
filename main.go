@@ -33,6 +33,8 @@ config: -c, $SLEEVE_CONFIG or ~/.config/sleeve/config.yaml;
 
 commands:
   run      scan, then art, then lyrics (the nightly job)
+  watch    keep running: index changes, optionally tidy settled releases
+           (--tidy), fetch art and lyrics, trigger Navidrome scans
   scan     index new and changed files, drop vanished ones
   art      write cover art for albums that have none
   lyrics   write .lrc lyrics next to tracks that have none
@@ -51,6 +53,7 @@ query: word, field:value, field:=exact, field::regex, field:1..9, ^negated
 `
 
 type app struct {
+	ours map[string]time.Time // folder mtimes after our own changes
 	cfg  *config.Config
 	db   *library.DB
 	disc *regexp.Regexp
@@ -96,7 +99,7 @@ func run() int {
 	commands := map[string]func(context.Context, *app, []string) error{
 		"run": cmdRun, "scan": cmdScan, "art": cmdArt, "lyrics": cmdLyrics,
 		"ls": cmdList, "stats": cmdStats, "missing": cmdMissing, "dupes": cmdDupes,
-		"tidy": cmdTidy, "split": cmdSplit,
+		"tidy": cmdTidy, "split": cmdSplit, "watch": cmdWatch,
 	}
 
 	cfg, err := config.Load(*cfgPath)

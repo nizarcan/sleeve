@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 type Rename struct{ From, To string }
@@ -22,6 +23,7 @@ type LeanPlan struct {
 	Rips    []string // folders holding an unsplit single-file rip, skipped
 	Albums  int
 	NoCover []string
+	Busy    []string // album folders still being written, skipped
 }
 
 func (l *LeanPlan) Summary() string {
@@ -39,8 +41,8 @@ func (l *LeanPlan) Summary() string {
 	for _, k := range keys {
 		parts = append(parts, fmt.Sprintf("%s=%d", k, byExt[k]))
 	}
-	return fmt.Sprintf("delete=%d (%s) cover_renames=%d albums=%d without_cover=%d unsplit_rips=%d",
-		len(l.Delete), strings.Join(parts, " "), len(l.Renames), l.Albums, len(l.NoCover), len(l.Rips))
+	return fmt.Sprintf("delete=%d (%s) cover_renames=%d albums=%d without_cover=%d unsplit_rips=%d busy=%d",
+		len(l.Delete), strings.Join(parts, " "), len(l.Renames), l.Albums, len(l.NoCover), len(l.Rips), len(l.Busy))
 }
 
 // Cover names in media-server priority order (cover.*, folder.*, front.*).
@@ -62,23 +64,33 @@ func CoverRank(name string) int {
 var cueTrack = regexp.MustCompile(`(?m)^\s*TRACK\s`)
 
 type file struct {
-	rel  string
-	size int64
+	rel   string
+	size  int64
+	mtime time.Time
 }
 
-// Walk lists library files (relative, slash-separated), skipping hidden
-// entries and names matching ignore globs.
-func Walk(root string, ignore []string) ([]string, error) {
-	fs, err := walk(root, ignore)
-	out := make([]string, len(fs))
-	for i, f := range fs {
-		out[i] = f.rel
-	}
-	return out, err
+// File is a library file with its size and modification time.
+type File struct {
+	Rel   string
+	Size  int64
+	Mtime time.Time
 }
 
-func walk(root string, ignore []string) ([]file, error) {
-	var out []file
+// Snapshot is one walk of the library: its files, plus the folders that
+// changed within the settle window and are therefore still being written.
+type Snapshot struct {
+	files []file
+	busy  []string
+}
+
+// Take walks root, skipping hidden entries and names matching ignore globs.
+// A folder is busy when it or a file directly in it changed within settle.
+// Folders whose modification time equals ours (recorded after our own moves
+// and deletions) are not counted.
+func Take(root string, ignore []string, settle time.Duration, ours map[string]time.Time) (*Snapshot, error) {
+	s := &Snapshot{}
+	cutoff := time.Now().Add(-settle)
+	busy := map[string]bool{}
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || p == root {
 			return err
@@ -96,29 +108,132 @@ func walk(root string, ignore []string) ([]file, error) {
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
 		info, err := d.Info()
 		if err != nil {
 			return nil
 		}
 		rel, _ := filepath.Rel(root, p)
-		out = append(out, file{filepath.ToSlash(rel), info.Size()})
+		rel = filepath.ToSlash(rel)
+		recent := settle > 0 && info.ModTime().After(cutoff)
+		switch {
+		case d.IsDir():
+			if t, ok := ours[rel]; recent && !(ok && t.Equal(info.ModTime())) {
+				busy[rel] = true
+			}
+		case d.Type().IsRegular():
+			s.files = append(s.files, file{rel, info.Size(), info.ModTime()})
+			if recent {
+				busy[path.Dir(rel)] = true
+			}
+		}
 		return nil
 	})
-	sort.Slice(out, func(i, j int) bool { return out[i].rel < out[j].rel })
-	return out, err
+	sort.Slice(s.files, func(i, j int) bool { return s.files[i].rel < s.files[j].rel })
+	s.busy = sortedKeys(busy)
+	return s, err
+}
+
+// Busy reports whether dir or anything below it is still changing.
+func (s *Snapshot) Busy(dir string) bool {
+	for _, b := range s.busy {
+		if dir == "." || b == dir || strings.HasPrefix(b, dir+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// Touched lists the folders a plan's moves change, with their parents.
+func (p *Plan) Touched() []string {
+	var dirs []string
+	for _, r := range p.Releases {
+		for _, m := range r.Moves {
+			dirs = append(dirs, path.Dir(m.Src), path.Dir(m.Dst))
+		}
+	}
+	return withParents(dirs)
+}
+
+// Touched lists the folders lean changes, with their parents.
+func (l *LeanPlan) Touched() []string {
+	var dirs []string
+	for _, f := range l.Delete {
+		dirs = append(dirs, path.Dir(f))
+	}
+	for _, r := range l.Renames {
+		dirs = append(dirs, path.Dir(r.From))
+	}
+	return withParents(dirs)
+}
+
+func withParents(dirs []string) []string {
+	seen := map[string]bool{}
+	for _, d := range dirs {
+		for ; d != "." && d != "/" && d != "" && !seen[d]; d = path.Dir(d) {
+			seen[d] = true
+		}
+	}
+	return sortedKeys(seen)
+}
+
+// Allow clears busy marks caused by our own moves: the given folders, their
+// subfolders and their parents.
+func (s *Snapshot) Allow(dirs []string) {
+	kept := s.busy[:0]
+	for _, b := range s.busy {
+		mine := false
+		for _, d := range dirs {
+			if b == d || strings.HasPrefix(b, d+"/") || strings.HasPrefix(d, b+"/") || b == "." {
+				mine = true
+				break
+			}
+		}
+		if !mine {
+			kept = append(kept, b)
+		}
+	}
+	s.busy = kept
+}
+
+// Paths lists the files, relative and slash-separated.
+func (s *Snapshot) Paths() []string {
+	out := make([]string, len(s.files))
+	for i, f := range s.files {
+		out[i] = f.rel
+	}
+	return out
+}
+
+// Files lists the files with size and modification time.
+func (s *Snapshot) Files() []File {
+	out := make([]File, len(s.files))
+	for i, f := range s.files {
+		out[i] = File{f.rel, f.size, f.mtime}
+	}
+	return out
+}
+
+// Settled drops releases whose source or destination is still changing and
+// returns how many were held back.
+func (p *Plan) Settled(s *Snapshot) (*Plan, int) {
+	out := &Plan{Notes: p.Notes}
+	waiting := 0
+	for _, r := range p.Releases {
+		if s.Busy(r.Source) || s.Busy(r.Dest) {
+			waiting++
+			continue
+		}
+		out.Releases = append(out.Releases, r)
+	}
+	return out, waiting
 }
 
 // PlanLean keeps audio, .lrc files matching a track, and one cover per album
 // folder (renamed to cover.<ext>); everything else is deleted. keep globs
 // (matched against the relative path and the base name) protect files.
-func PlanLean(root string, ignore, keep []string) (*LeanPlan, error) {
-	files, err := walk(root, ignore)
-	if err != nil {
-		return nil, err
-	}
+// Albums still being written (busy in the snapshot) are left alone.
+func PlanLean(root string, snap *Snapshot, keep []string) *LeanPlan {
+	files := snap.files
 	lp := &LeanPlan{}
 
 	nAudio := map[string]int{}
@@ -164,9 +279,26 @@ func PlanLean(root string, ignore, keep []string) (*LeanPlan, error) {
 		}
 	}
 	lp.Albums = len(stems)
+	// A file belongs to its nearest album folder; files outside any album
+	// to their own folder. Busy units are left for a later run.
+	unit := func(rel string) string {
+		d := path.Dir(rel)
+		for x := d; ; x = path.Dir(x) {
+			if stems[x] != nil {
+				return x
+			}
+			if x == "." {
+				return d
+			}
+		}
+	}
 
 	covers := map[string]bool{}
 	for _, album := range sortedKeys(stems) {
+		if snap.Busy(album) {
+			lp.Busy = append(lp.Busy, album)
+			continue
+		}
 		type cand struct {
 			sub, notCoverJPG bool
 			rank             int
@@ -229,6 +361,9 @@ func PlanLean(root string, ignore, keep []string) (*LeanPlan, error) {
 	for _, f := range live {
 		d := path.Dir(f.rel)
 		e := ext(f.rel)
+		if snap.Busy(unit(f.rel)) {
+			continue
+		}
 		switch {
 		case audioExt[e], covers[f.rel], kept(f.rel):
 		case e == ".lrc" && stems[d][strings.TrimSuffix(path.Base(f.rel), path.Ext(f.rel))]:
@@ -236,7 +371,7 @@ func PlanLean(root string, ignore, keep []string) (*LeanPlan, error) {
 			lp.Delete = append(lp.Delete, f.rel)
 		}
 	}
-	return lp, nil
+	return lp
 }
 
 // ApplyLean deletes, renames covers into place and prunes empty folders.

@@ -22,12 +22,28 @@ type Config struct {
 	Tidy      Tidy      `yaml:"tidy"`
 	Split     Split     `yaml:"split"`
 	Navidrome Navidrome `yaml:"navidrome"`
+	Watch     Watch     `yaml:"watch"`
+}
+
+type Watch struct {
+	Interval time.Duration `yaml:"interval"`
+	// Address for /healthz and POST /trigger, e.g. ":8080"; empty disables.
+	Listen string `yaml:"listen"`
+	// Tidy settled new releases automatically. Off by default: it moves files.
+	Tidy bool `yaml:"tidy"`
+	// Art and lyrics also run this often without changes, for rechecks.
+	Maintenance time.Duration `yaml:"maintenance"`
 }
 
 type Tidy struct {
 	// Globs (relative path or base name) that lean never deletes.
 	Keep        []string `yaml:"keep"`
 	MaxReleases int      `yaml:"max_releases"`
+	// Folders changed more recently than this are still being written and
+	// are skipped until they settle.
+	Settle time.Duration `yaml:"settle"`
+	// Shell command run after files moved, with the moves as JSON on stdin.
+	Hook string `yaml:"hook"`
 }
 
 type Split struct {
@@ -134,7 +150,8 @@ func Default() *Config {
 			RecheckDays:  7,
 			Similarity:   0.9,
 		},
-		Tidy: Tidy{MaxReleases: 40},
+		Tidy:  Tidy{MaxReleases: 40, Settle: 2 * time.Minute},
+		Watch: Watch{Interval: time.Minute, Maintenance: time.Hour},
 		Lyrics: Lyrics{
 			Plain:        true,
 			SkipEmbedded: "synced",

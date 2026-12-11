@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nizarcan/sleeve/internal/library"
 )
@@ -211,10 +212,11 @@ func TestLean(t *testing.T) {
 		"junk-at-root.txt":        "j",
 		".hidden/file":            "h",
 	})
-	lp, err := PlanLean(root, nil, []string{"keep.txt"})
+	snap, err := Take(root, nil, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	lp := PlanLean(root, snap, []string{"keep.txt"})
 	sort.Strings(lp.Delete)
 	want := []string{"A/Album/Scans/Front.jpg", "A/Album/info.nfo", "A/Album/orphan.lrc", "A/Album/proof.jpg", "A/Album/rip.log", "junk-at-root.txt"}
 	if strings.Join(lp.Delete, ",") != strings.Join(want, ",") {
@@ -239,5 +241,79 @@ func TestLean(t *testing.T) {
 	}
 	if exists(root, "A/Album/Scans") {
 		t.Error("emptied Scans/ not pruned")
+	}
+}
+
+func age(t *testing.T, root string, d time.Duration) {
+	t.Helper()
+	old := time.Now().Add(-d)
+	filepath.Walk(root, func(p string, _ os.FileInfo, err error) error {
+		if err == nil {
+			os.Chtimes(p, old, old)
+		}
+		return nil
+	})
+}
+
+func TestSettle(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, map[string]string{
+		"Done/Album/01.flac":     "a",
+		"Done/Album/junk.nfo":    "j",
+		"Done/Album/Scans/x.jpg": "s",
+	})
+	age(t, root, time.Hour)
+	// A second album is still being copied: fresh files, its cover not yet followed by audio.
+	write(t, root, map[string]string{
+		"Copying/Album/cover.jpg": "c",
+		"Copying/Album/01.flac":   "a",
+		"Copying/Album/info.nfo":  "n",
+	})
+
+	snap, err := Take(root, nil, time.Minute, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Busy("Copying/Album") || !snap.Busy("Copying") || snap.Busy("Done/Album") || !snap.Busy(".") {
+		t.Fatalf("busy = %v", snap.busy)
+	}
+	lp := PlanLean(root, snap, nil)
+	sort.Strings(lp.Delete)
+	if strings.Join(lp.Delete, ",") != "Done/Album/Scans/x.jpg,Done/Album/junk.nfo" {
+		t.Errorf("lean touched a busy album or missed a settled one: %v", lp.Delete)
+	}
+	if len(lp.Busy) != 1 || lp.Busy[0] != "Copying/Album" {
+		t.Errorf("busy albums = %v", lp.Busy)
+	}
+
+	p := &Plan{Releases: []Release{{Source: "Copying/Album", Dest: "A/Album (2020)"}, {Source: "Done/Album", Dest: "B/Album (2020)"}}}
+	kept, waiting := p.Settled(snap)
+	if waiting != 1 || len(kept.Releases) != 1 || kept.Releases[0].Source != "Done/Album" {
+		t.Errorf("Settled = %+v, %d", kept.Releases, waiting)
+	}
+
+	snap.Allow([]string{"Copying/Album"})
+	if snap.Busy("Copying/Album") {
+		t.Error("Allow kept our own folder busy")
+	}
+	if zero, _ := Take(root, nil, 0, nil); zero.Busy(".") {
+		t.Error("settle 0 should mark nothing busy")
+	}
+
+	// A folder whose change was ours is not busy; a later change by someone else is.
+	info, _ := os.Stat(filepath.Join(root, "Copying/Album"))
+	os.Remove(filepath.Join(root, "Copying/Album/info.nfo"))
+	info, _ = os.Stat(filepath.Join(root, "Copying/Album"))
+	old := time.Now().Add(-time.Hour)
+	for _, f := range []string{"Copying/Album/cover.jpg", "Copying/Album/01.flac"} {
+		os.Chtimes(filepath.Join(root, f), old, old)
+	}
+	ours := map[string]time.Time{"Copying/Album": info.ModTime()}
+	if s, _ := Take(root, nil, time.Minute, ours); s.Busy("Copying/Album") {
+		t.Error("our own deletion kept the album busy")
+	}
+	write(t, root, map[string]string{"Copying/Album/02.flac": "b"})
+	if s, _ := Take(root, nil, time.Minute, ours); !s.Busy("Copying/Album") {
+		t.Error("a new file after our change was not seen")
 	}
 }

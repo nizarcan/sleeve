@@ -103,6 +103,7 @@ func newApp(t *testing.T, root string) *app {
 	cfg.Art.Sources = []string{"filesystem", "musicbrainz", "deezer"}
 	cfg.HTTP.Retries = 0
 	cfg.HTTP.Providers = nil
+	cfg.Tidy.Settle = 0
 	db, err := library.Open(cfg.Library)
 	if err != nil {
 		t.Fatal(err)

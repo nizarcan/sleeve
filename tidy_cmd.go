@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -31,18 +34,171 @@ func (a *app) navidrome() *navidrome.Client {
 
 var navidromePoll = 2 * time.Second
 
+// remember records the current modification time of folders we changed, so
+// later settle checks do not mistake our own work for new activity.
+func (a *app) remember(dirs []string) {
+	if a.ours == nil {
+		a.ours = map[string]time.Time{}
+	}
+	cutoff := time.Now().Add(-24 * time.Hour)
+	for d, t := range a.ours {
+		if t.Before(cutoff) {
+			delete(a.ours, d)
+		}
+	}
+	for _, d := range dirs {
+		if info, err := os.Stat(filepath.Join(a.cfg.Directory, filepath.FromSlash(d))); err == nil {
+			a.ours[d] = info.ModTime()
+		}
+	}
+}
+
+type tidyRun struct {
+	plan    *tidy.Plan
+	lean    *tidy.LeanPlan // nil when lean is off
+	waiting int            // releases held back: still changing, or over the batch size
+}
+
+// planTidy plans renames and lean for folders that have settled. The index
+// must be current.
+func planTidy(a *app, settle time.Duration, lean bool) (*tidyRun, error) {
+	items, _, err := a.load()
+	if err != nil {
+		return nil, err
+	}
+	snap, err := tidy.Take(a.cfg.Directory, a.cfg.Scan.Ignore, settle, a.ours)
+	if err != nil {
+		return nil, err
+	}
+	run := &tidyRun{}
+	run.plan, run.waiting = tidy.Build(items, snap.Paths(), a.disc).Settled(snap)
+	if lean {
+		run.lean = tidy.PlanLean(a.cfg.Directory, snap, a.cfg.Tidy.Keep)
+	}
+	return run, nil
+}
+
+// applyTidy moves the planned releases between two Navidrome scans (when
+// configured), leans, keeps the index in step, and runs the hook. It returns
+// the number of files moved.
+func applyTidy(ctx context.Context, a *app, run *tidyRun) (int, error) {
+	root := a.cfg.Directory
+	if len(run.plan.Releases) == 0 {
+		if run.lean != nil && (len(run.lean.Delete) > 0 || len(run.lean.Renames) > 0) {
+			if err := tidy.ApplyLean(root, run.lean, nil); err != nil {
+				return 0, err
+			}
+			a.remember(run.lean.Touched())
+			slog.Info("lean", "result", run.lean.Summary())
+		}
+		return 0, nil
+	}
+	if err := tidy.Check(root, run.plan); err != nil {
+		return 0, fmt.Errorf("pre-flight:\n%w", err)
+	}
+	undoDir := filepath.Join(filepath.Dir(a.cfg.Library), "tidy")
+	if err := os.MkdirAll(undoDir, 0o755); err != nil {
+		return 0, err
+	}
+	uf, err := os.CreateTemp(undoDir, "undo-"+time.Now().UTC().Format("20060102T150405Z")+"-*.jsonl")
+	if err != nil {
+		return 0, err
+	}
+	defer uf.Close()
+	undoPath := uf.Name()
+
+	w := a.db.Writer()
+	moved := 0
+	err = aligned(ctx, a.navidrome(), func() error {
+		n, err := tidy.Apply(root, run.plan, uf, func(m tidy.Move) error { return w.RenameItem(m.Src, m.Dst) })
+		moved = n
+		slog.Info("tidy", "moved", n, "releases", len(run.plan.Releases), "undo", undoPath)
+		if err != nil {
+			return err
+		}
+		a.remember(run.plan.Touched())
+		var touched []string
+		for _, r := range run.plan.Releases {
+			if err := w.RenameAlbumDir(r.Source, r.Dest); err != nil {
+				return err
+			}
+			touched = append(touched, r.Source, r.Dest)
+		}
+		if run.lean == nil {
+			return nil
+		}
+		// Re-plan lean on the new layout; our own moves do not count as activity.
+		snap, err := tidy.Take(root, a.cfg.Scan.Ignore, a.cfg.Tidy.Settle, a.ours)
+		if err != nil {
+			return err
+		}
+		snap.Allow(touched)
+		lp := tidy.PlanLean(root, snap, a.cfg.Tidy.Keep)
+		if err := tidy.ApplyLean(root, lp, uf); err != nil {
+			return err
+		}
+		a.remember(lp.Touched())
+		slog.Info("lean", "result", lp.Summary())
+		return nil
+	})
+	if ferr := w.Flush(); err == nil {
+		err = ferr
+	}
+	if err != nil {
+		return moved, fmt.Errorf("%w (undo log: %s)", err, undoPath)
+	}
+	runHook(ctx, a, run.plan)
+	return moved, nil
+}
+
+type hookRelease struct {
+	Source string `json:"source"`
+	Dest   string `json:"dest"`
+	Files  int    `json:"files"`
+}
+
+// runHook runs tidy.hook with {"root": ..., "releases": [...]} on stdin.
+// Failures are logged; the files have already moved.
+func runHook(ctx context.Context, a *app, p *tidy.Plan) {
+	if a.cfg.Tidy.Hook == "" || len(p.Releases) == 0 {
+		return
+	}
+	ev := struct {
+		Event    string        `json:"event"`
+		Root     string        `json:"root"`
+		Releases []hookRelease `json:"releases"`
+	}{Event: "tidy", Root: a.cfg.Directory}
+	for _, r := range p.Releases {
+		ev.Releases = append(ev.Releases, hookRelease{r.Source, r.Dest, len(r.Moves)})
+	}
+	body, _ := json.Marshal(ev)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", a.cfg.Tidy.Hook)
+	cmd.Stdin = bytes.NewReader(body)
+	cmd.Env = append(os.Environ(), "SLEEVE_EVENT=tidy", "SLEEVE_DIRECTORY="+a.cfg.Directory)
+	out, err := cmd.CombinedOutput()
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if line != "" {
+			slog.Info("hook", "out", line)
+		}
+	}
+	if err != nil {
+		slog.Warn("hook failed", "err", err)
+	}
+}
+
 func cmdTidy(ctx context.Context, a *app, args []string) error {
 	fs := flags("tidy")
 	apply := fs.Bool("apply", false, "move and delete (default: print the plan)")
 	undo := fs.String("undo", "", "revert the moves in this undo log")
 	noLean := fs.Bool("no-lean", false, "only rename; keep extra files")
 	maxRel := fs.Int("max-releases", a.cfg.Tidy.MaxReleases, "refuse to apply larger plans")
+	settle := fs.Duration("settle", a.cfg.Tidy.Settle, "skip folders changed more recently than this")
 	list := fs.Bool("list", false, "print every move, deletion and note")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	root := a.cfg.Directory
-	nd := a.navidrome()
 
 	if *undo != "" {
 		f, err := os.Open(*undo)
@@ -51,8 +207,8 @@ func cmdTidy(ctx context.Context, a *app, args []string) error {
 		}
 		defer f.Close()
 		w := a.db.Writer()
-		err = aligned(ctx, nd, func() error {
-			n, err := tidy.Undo(root, f, func(m tidy.Move) error { return w.RenameItem(m.Src, m.Dst) })
+		err = aligned(ctx, a.navidrome(), func() error {
+			n, err := tidy.Undo(a.cfg.Directory, f, func(m tidy.Move) error { return w.RenameItem(m.Src, m.Dst) })
 			slog.Info("undo", "renamed", n)
 			return err
 		})
@@ -65,67 +221,20 @@ func cmdTidy(ctx context.Context, a *app, args []string) error {
 	if err := doScan(ctx, a, scan.Options{}); err != nil {
 		return err
 	}
-	items, _, err := a.load()
+	run, err := planTidy(a, *settle, !*noLean)
 	if err != nil {
 		return err
 	}
-	files, err := tidy.Walk(root, a.cfg.Scan.Ignore)
-	if err != nil {
-		return err
-	}
-	plan := tidy.Build(items, files, a.disc)
-	var lean *tidy.LeanPlan
-	if !*noLean {
-		if lean, err = tidy.PlanLean(root, a.cfg.Scan.Ignore, a.cfg.Tidy.Keep); err != nil {
-			return err
-		}
-	}
-	printPlan(plan, lean, *list)
-
+	printPlan(run, *list)
 	if !*apply {
 		fmt.Println("\ndry run; rerun with --apply")
 		return nil
 	}
-	if len(plan.Releases) > *maxRel {
-		return fmt.Errorf("%d releases to move exceeds --max-releases %d; review the plan", len(plan.Releases), *maxRel)
+	if len(run.plan.Releases) > *maxRel {
+		return fmt.Errorf("%d releases to move exceeds --max-releases %d; review the plan", len(run.plan.Releases), *maxRel)
 	}
-	if err := tidy.Check(root, plan); err != nil {
-		return fmt.Errorf("pre-flight:\n%w", err)
-	}
-
-	if len(plan.Releases) > 0 {
-		undoPath := filepath.Join(filepath.Dir(a.cfg.Library), "tidy", "undo-"+time.Now().UTC().Format("20060102T150405Z")+".jsonl")
-		if err := os.MkdirAll(filepath.Dir(undoPath), 0o755); err != nil {
-			return err
-		}
-		uf, err := os.OpenFile(undoPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if err != nil {
-			return err
-		}
-		defer uf.Close()
-		w := a.db.Writer()
-		err = aligned(ctx, nd, func() error {
-			n, err := tidy.Apply(root, plan, uf, func(m tidy.Move) error { return w.RenameItem(m.Src, m.Dst) })
-			slog.Info("tidy", "renamed", n, "releases", len(plan.Releases), "undo", undoPath)
-			if err != nil {
-				return err
-			}
-			for _, r := range plan.Releases {
-				if err := w.RenameAlbumDir(r.Source, r.Dest); err != nil {
-					return err
-				}
-			}
-			return leanNow(a, root, *noLean, uf)
-		})
-		if ferr := w.Flush(); err == nil {
-			err = ferr
-		}
-		if err != nil {
-			return fmt.Errorf("%w (undo log: %s)", err, undoPath)
-		}
-		return nil
-	}
-	return leanNow(a, root, *noLean, nil)
+	_, err = applyTidy(ctx, a, run)
+	return err
 }
 
 // aligned runs fn between two Navidrome scans, so each moved file's old and
@@ -155,22 +264,8 @@ func aligned(ctx context.Context, nd *navidrome.Client, fn func() error) error {
 	return nil
 }
 
-func leanNow(a *app, root string, skip bool, undo io.Writer) error {
-	if skip {
-		return nil
-	}
-	lp, err := tidy.PlanLean(root, a.cfg.Scan.Ignore, a.cfg.Tidy.Keep)
-	if err != nil {
-		return err
-	}
-	if err := tidy.ApplyLean(root, lp, undo); err != nil {
-		return err
-	}
-	slog.Info("lean", "result", lp.Summary())
-	return nil
-}
-
-func printPlan(p *tidy.Plan, lean *tidy.LeanPlan, list bool) {
+func printPlan(run *tidyRun, list bool) {
+	p := run.plan
 	fmt.Printf("move: %d releases, %d files\n", len(p.Releases), p.Files())
 	for _, r := range p.Releases {
 		fmt.Printf("  %s\n    -> %s (%d files)\n", r.Source, r.Dest, len(r.Moves))
@@ -179,6 +274,9 @@ func printPlan(p *tidy.Plan, lean *tidy.LeanPlan, list bool) {
 				fmt.Printf("       %s -> %s\n", m.Src, m.Dst)
 			}
 		}
+	}
+	if run.waiting > 0 {
+		fmt.Printf("still changing, skipped until settled: %d releases\n", run.waiting)
 	}
 	if len(p.Notes) > 0 {
 		kinds := map[string][]string{}
@@ -200,6 +298,7 @@ func printPlan(p *tidy.Plan, lean *tidy.LeanPlan, list bool) {
 			}
 		}
 	}
+	lean := run.lean
 	if lean == nil {
 		return
 	}
@@ -232,10 +331,11 @@ func cmdSplit(ctx context.Context, a *app, args []string) error {
 		return err
 	}
 	if fs.NArg() == 0 {
-		lp, err := tidy.PlanLean(a.cfg.Directory, a.cfg.Scan.Ignore, nil)
+		snap, err := tidy.Take(a.cfg.Directory, a.cfg.Scan.Ignore, 0, nil)
 		if err != nil {
 			return err
 		}
+		lp := tidy.PlanLean(a.cfg.Directory, snap, nil)
 		if len(lp.Rips) == 0 {
 			fmt.Println("no unsplit single-file rips")
 		}
@@ -263,7 +363,7 @@ func cmdSplit(ctx context.Context, a *app, args []string) error {
 	if err != nil || *dry {
 		return err
 	}
-	slog.Info("split verified", "pcm_md5", res.PCMMD5, "originals", filepath.Join(*originals, fs.Arg(0)))
+	slog.Info("split verified", "pcm_md5", res.PCMMD5, "originals", path.Join(*originals, fs.Arg(0)))
 	slog.Info("the old single-file entry shows under Navidrome's Missing Files; lyrics and art arrive with the next run")
 	return doScan(ctx, a, scan.Options{})
 }
