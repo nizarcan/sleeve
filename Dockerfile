@@ -1,13 +1,11 @@
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
-ARG TARGETOS TARGETARCH VERSION=dev
-WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o /sleeve .
-
-FROM gcr.io/distroless/static-debian12:nonroot
-COPY --from=build /sleeve /usr/local/bin/sleeve
-ENTRYPOINT ["/usr/local/bin/sleeve"]
+# Packages the binaries from `make dist`; no compiler in the image build.
+FROM alpine:3.25.0
+ARG TARGETOS TARGETARCH
+RUN apk add --no-cache ca-certificates tzdata \
+ && install -d -o 1000 -g 1000 /state /music
+COPY dist/bin/${TARGETOS}_${TARGETARCH}/sleeve /usr/local/bin/sleeve
+ENV SLEEVE_DIRECTORY=/music \
+    SLEEVE_LIBRARY=/state/sleeve.db
+USER 1000:1000
+ENTRYPOINT ["sleeve"]
 CMD ["run"]

@@ -1,8 +1,10 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -73,9 +75,8 @@ type Lyrics struct {
 
 func Default() *Config {
 	return &Config{
-		Directory: "/music",
-		Library:   "/state/sleeve.db",
-		Workers:   runtime.NumCPU(),
+		Library: filepath.Join(dataHome(), "sleeve", "sleeve.db"),
+		Workers: runtime.NumCPU(),
 		Scan: Scan{
 			Extensions:    []string{"mp3", "flac", "m4a", "mp4", "m4b", "aac", "alac", "ogg", "oga", "opus", "wav", "aif", "aiff", "wma", "ape", "wv", "mpc", "dsf", "dff"},
 			Ignore:        []string{".*", "@eaDir", "#recycle", "lost+found"},
@@ -121,10 +122,41 @@ func Default() *Config {
 	}
 }
 
-// Load reads path over the defaults. Environment variables in the file are
-// expanded, so API keys can come from secrets. An empty path yields defaults.
+func dataHome() string {
+	if d := os.Getenv("XDG_DATA_HOME"); d != "" {
+		return d
+	}
+	if h, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(h, ".local", "share")
+	}
+	return "."
+}
+
+// DefaultPath is the config file used when none is given, if it exists.
+func DefaultPath() string {
+	d := os.Getenv("XDG_CONFIG_HOME")
+	if d == "" {
+		h, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		d = filepath.Join(h, ".config")
+	}
+	return filepath.Join(d, "sleeve", "config.yaml")
+}
+
+// Load reads path (or DefaultPath when it exists) over the defaults, then
+// applies SLEEVE_DIRECTORY and SLEEVE_LIBRARY. Environment variables in the
+// file are expanded, so API keys can come from secrets.
 func Load(path string) (*Config, error) {
 	cfg := Default()
+	if path == "" {
+		if p := DefaultPath(); p != "" {
+			if _, err := os.Stat(p); err == nil {
+				path = p
+			}
+		}
+	}
 	if path != "" {
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -133,6 +165,15 @@ func Load(path string) (*Config, error) {
 		if err := yaml.Unmarshal([]byte(os.ExpandEnv(string(raw))), cfg); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
+	}
+	if v := os.Getenv("SLEEVE_DIRECTORY"); v != "" {
+		cfg.Directory = v
+	}
+	if v := os.Getenv("SLEEVE_LIBRARY"); v != "" {
+		cfg.Library = v
+	}
+	if cfg.Directory == "" {
+		return nil, errors.New("no music directory: set directory in the config or SLEEVE_DIRECTORY")
 	}
 	if cfg.Workers < 1 {
 		cfg.Workers = 1

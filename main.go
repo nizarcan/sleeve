@@ -28,6 +28,9 @@ var version = "dev"
 
 const usage = `usage: sleeve [-c config] [-v|-q] <command> [flags] [query]
 
+config: -c, $SLEEVE_CONFIG or ~/.config/sleeve/config.yaml;
+        $SLEEVE_DIRECTORY and $SLEEVE_LIBRARY override directory and library
+
 commands:
   run      scan, then art, then lyrics (the nightly job)
   scan     index new and changed files, drop vanished ones
@@ -38,6 +41,7 @@ commands:
   missing  albums with gaps in their track numbers
   dupes    duplicate tracks (-a albums)
   config   print the effective configuration
+  version  print the version
 
 query: word, field:value, field:=exact, field::regex, field:1..9, ^negated
 `
@@ -63,7 +67,7 @@ func run() int {
 	if err := global.Parse(os.Args[1:]); err != nil {
 		return 2
 	}
-	if *showVersion {
+	if *showVersion || global.Arg(0) == "version" {
 		fmt.Println(version)
 		return 0
 	}
@@ -81,6 +85,10 @@ func run() int {
 		return 2
 	}
 	cmd, args := args[0], args[1:]
+	if cmd == "help" {
+		fmt.Print(usage)
+		return 0
+	}
 	commands := map[string]func(context.Context, *app, []string) error{
 		"run": cmdRun, "scan": cmdScan, "art": cmdArt, "lyrics": cmdLyrics,
 		"ls": cmdList, "stats": cmdStats, "missing": cmdMissing, "dupes": cmdDupes,
@@ -92,7 +100,13 @@ func run() int {
 		return 2
 	}
 	if cmd == "config" {
-		out, _ := yaml.Marshal(cfg)
+		shown := *cfg
+		for _, k := range []*string{&shown.Art.LastFMKey, &shown.Art.FanartKey} {
+			if *k != "" {
+				*k = "(set)"
+			}
+		}
+		out, _ := yaml.Marshal(&shown)
 		os.Stdout.Write(out)
 		return 0
 	}
