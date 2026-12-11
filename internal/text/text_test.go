@@ -38,3 +38,22 @@ func TestNumPairYear(t *testing.T) {
 		t.Errorf("Year = %d", y)
 	}
 }
+
+func TestRepair(t *testing.T) {
+	fixed := map[string]string{
+		"ￃﾈkￃﾳ":        "Èkó",
+		"CafÃ©":        "Café",
+		"Donâ€™t Stop": "Don’t Stop",
+		"BeyoncÃ©":     "Beyoncé",
+	}
+	for in, want := range fixed {
+		if got, ok := Repair(in); !ok || got != want {
+			t.Errorf("Repair(%q) = %q, %v; want %q", in, got, ok, want)
+		}
+	}
+	for _, s := range []string{"Èkó", "Café", "بنی آدم", "ｱﾙﾊﾞﾑ", "Sigur Rós", "Ãsgeir", "WOTW / POTP", "="} {
+		if got, ok := Repair(s); ok || got != s {
+			t.Errorf("Repair(%q) changed it to %q", s, got)
+		}
+	}
+}

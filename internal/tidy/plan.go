@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nizarcan/sleeve/internal/library"
+	"github.com/nizarcan/sleeve/internal/text"
 )
 
 type Move struct {
@@ -154,6 +155,16 @@ type candidate struct {
 // edition, format or counter suffix.
 func Build(items []*library.Item, files []string, disc *regexp.Regexp) *Plan {
 	p := &Plan{}
+	// Names come from repaired tag text; the tag itself is never changed.
+	garbled := map[string]bool{}
+	name := func(s string, it *library.Item) string {
+		r, ok := text.Repair(s)
+		if ok && !garbled[it.Path] {
+			garbled[it.Path] = true
+			p.Notes = append(p.Notes, Note{"garbled_tag", it.Path})
+		}
+		return r
+	}
 	fileSet := make(map[string]bool, len(files))
 	for _, f := range files {
 		fileSet[f] = true
@@ -217,12 +228,12 @@ func Build(items []*library.Item, files []string, disc *regexp.Regexp) *Plan {
 				year = max(year, t.Year())
 			}
 		}
-		album := main[0].Album()
+		album := name(main[0].Album(), main[0])
 		folder := album
 		if year > 0 {
 			folder = fmt.Sprintf("%s (%d)", album, year)
 		}
-		base := [2]string{Clean(AlbumArtist(main[0])), Clean(folder)}
+		base := [2]string{Clean(name(AlbumArtist(main[0]), main[0])), Clean(folder)}
 		if wanted[base] == nil {
 			bases = append(bases, base)
 		}
@@ -281,7 +292,7 @@ func Build(items []*library.Item, files []string, disc *regexp.Regexp) *Plan {
 		multi := len(discs) > 1
 		stem := func(t *library.Item) string {
 			n, _ := t.Track()
-			title := t.Title()
+			title := name(t.Title(), t)
 			if title == "" {
 				title = strings.TrimSuffix(path.Base(t.Path), path.Ext(t.Path))
 			}

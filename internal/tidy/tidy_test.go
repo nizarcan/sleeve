@@ -79,6 +79,7 @@ func TestBuild(t *testing.T) {
 		item(12, "root.mp3", tags{"ALBUM": "A", "TITLE": "r"}),
 		item(13, "Done/Album (2001)/01 - Song.flac", tags{"ALBUMARTIST": "Done", "ALBUM": "Album", "DATE": "2001", "TITLE": "Song", "TRACKNUMBER": "1"}),
 		item(14, "SHM/Save the World (2011)/01 - Save the World.flac", tags{"ALBUMARTIST": "Swedish House Mafia feat. John Martin", "ALBUM": "Save the World", "DATE": "2011", "TITLE": "Save the World", "TRACKNUMBER": "01"}),
+		item(16, "Coldplay/Everyday Life (2019)/19 - x.flac", tags{"ALBUMARTIST": "Coldplay", "ALBUM": "Everyday Life", "DATE": "2019", "TITLE": "ￃﾈkￃﾳ", "TRACKNUMBER": "19"}),
 		item(15, "Max Richter/The Blue Notebooks (2004)/01 - Richter - The Blue Notebooks.flac", tags{"ALBUMARTIST": "Max Richter", "ALBUM": "The Blue Notebooks", "YEAR": "2004-02-26", "TITLE": "Richter - The Blue Notebooks", "TRACKNUMBER": "1"}),
 	}
 	files := []string{
@@ -106,6 +107,7 @@ func TestBuild(t *testing.T) {
 		"QOTSA/x/01.mp3":                                               "Queens of the Stone Age/Like Clockwork (2013)/01 - Keep Your Eyes Peeled.mp3",
 		"Comp/a.mp3":                                                   "Various Artists/Hits/Same.mp3",
 		"Comp/b.mp3":                                                   "Various Artists/Hits/Same (2).mp3",
+		"Coldplay/Everyday Life (2019)/19 - x.flac":                    "Coldplay/Everyday Life (2019)/19 - Èkó.flac",
 		"SHM/Save the World (2011)/01 - Save the World.flac":           "Swedish House Mafia/Save the World (2011)/01 - Save the World.flac",
 	}
 	for src, dst := range want {
@@ -123,7 +125,8 @@ func TestBuild(t *testing.T) {
 		notes[n.Path] = n.Kind
 	}
 	for path, kind := range map[string]string{"loose/untagged.mp3": "untagged", "root.mp3": "library_root",
-		"dl/Muse - Absolution (2003) [FLAC]/stray.mp3": "audio_not_indexed"} {
+		"dl/Muse - Absolution (2003) [FLAC]/stray.mp3": "audio_not_indexed",
+		"Coldplay/Everyday Life (2019)/19 - x.flac":    "garbled_tag"} {
 		if notes[path] != kind {
 			t.Errorf("note %s = %q, want %q", path, notes[path], kind)
 		}

@@ -5,7 +5,9 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
+	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -94,4 +96,30 @@ func Year(s string) int {
 	}
 	y, _ := strconv.Atoi(m[1])
 	return y
+}
+
+// Repair undoes two common tag corruptions and reports whether it changed s:
+// UTF-8 bytes widened into U+FF80..U+FFFF (signed-char bugs: "ￃﾈkￃﾳ" for
+// "Èkó") and UTF-8 decoded as Windows-1252 ("Ã¨" for "è"). A candidate is
+// accepted only if it is valid UTF-8, so ordinary text is never altered.
+func Repair(s string) (string, bool) {
+	if wide := strings.IndexFunc(s, func(r rune) bool { return r >= 0xFF80 && r <= 0xFFFF && r != utf8.RuneError }); wide >= 0 {
+		var b []byte
+		for _, r := range s {
+			if r >= 0xFF80 && r <= 0xFFFF && r != utf8.RuneError {
+				b = append(b, byte(r-0xFF00))
+			} else {
+				b = utf8.AppendRune(b, r)
+			}
+		}
+		if utf8.Valid(b) && string(b) != s {
+			return string(b), true
+		}
+	}
+	if strings.ContainsAny(s, "ÃÂâ") {
+		if b, err := charmap.Windows1252.NewEncoder().Bytes([]byte(s)); err == nil && utf8.Valid(b) && string(b) != s {
+			return string(b), true
+		}
+	}
+	return s, false
 }

@@ -236,14 +236,16 @@ type record struct {
 // then a search filtered by duration and similarity. nil means not found.
 func (f *Fetcher) lookup(ctx context.Context, it *library.Item) (*record, error) {
 	dur := int(math.Round(it.Length.Seconds()))
-	artists := []string{it.Artist()}
-	if aa := it.Tag("ALBUMARTIST"); aa != "" && text.Normalize(aa) != text.Normalize(it.Artist()) {
+	fix := func(s string) string { r, _ := text.Repair(s); return r }
+	title, artist, album := fix(it.Title()), fix(it.Artist()), fix(it.Album())
+	artists := []string{artist}
+	if aa := fix(it.Tag("ALBUMARTIST")); aa != "" && text.Normalize(aa) != text.Normalize(artist) {
 		artists = append(artists, aa)
 	}
-	for _, artist := range artists {
-		q := url.Values{"artist_name": {artist}, "track_name": {it.Title()}, "duration": {strconv.Itoa(dur)}}
-		if it.Album() != "" {
-			q.Set("album_name", it.Album())
+	for _, a := range artists {
+		q := url.Values{"artist_name": {a}, "track_name": {title}, "duration": {strconv.Itoa(dur)}}
+		if album != "" {
+			q.Set("album_name", album)
 		}
 		var rec record
 		err := f.http.JSON(ctx, "lrclib", BaseURL+"/get?"+q.Encode(), &rec)
@@ -256,7 +258,7 @@ func (f *Fetcher) lookup(ctx context.Context, it *library.Item) (*record, error)
 		slog.Debug("lyrics get rejected", "track", label(it), "err", err)
 	}
 
-	q := url.Values{"track_name": {it.Title()}, "artist_name": {it.Artist()}}
+	q := url.Values{"track_name": {title}, "artist_name": {artist}}
 	var recs []record
 	if err := f.http.JSON(ctx, "lrclib", BaseURL+"/search?"+q.Encode(), &recs); err != nil {
 		if httpx.IsRejected(err) {
@@ -268,8 +270,8 @@ func (f *Fetcher) lookup(ctx context.Context, it *library.Item) (*record, error)
 	for i := range recs {
 		r := &recs[i]
 		if math.Abs(r.Duration-it.Length.Seconds()) > float64(f.cfg.Tolerance) ||
-			text.Similarity(r.Track, it.Title()) < f.cfg.Similarity ||
-			text.Similarity(r.Artist, it.Artist()) < f.cfg.Similarity {
+			text.Similarity(r.Track, title) < f.cfg.Similarity ||
+			text.Similarity(r.Artist, artist) < f.cfg.Similarity {
 			continue
 		}
 		if best == nil || r.Synced != "" && best.Synced == "" {
