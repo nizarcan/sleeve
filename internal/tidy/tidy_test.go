@@ -1,0 +1,240 @@
+package tidy
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/nizarcan/sleeve/internal/library"
+)
+
+var disc = regexp.MustCompile(`(?i)^(cd|dis[ck]|side)[\s._#-]*\d+\b`)
+
+type tags map[string]string
+
+func item(id int64, p string, t tags) *library.Item {
+	it := &library.Item{ID: id, Path: p, Tags: map[string][]string{}, BitDepth: 16, SampleRate: 44100}
+	for k, v := range t {
+		it.Tags[k] = []string{v}
+	}
+	return it
+}
+
+func moves(p *Plan) map[string]string {
+	out := map[string]string{}
+	for _, r := range p.Releases {
+		for _, m := range r.Moves {
+			out[m.Src] = m.Dst
+		}
+	}
+	return out
+}
+
+func TestClean(t *testing.T) {
+	cases := map[string]string{
+		"...Like Clockwork (2013)": "Like Clockwork (2013)",
+		"Title: Subtitle":          "Title - Subtitle",
+		"AC/DC":                    "AC-DC",
+		`What? "Now"`:              "What Now",
+		"Don’t Stop":               "Don't Stop",
+		"trailing dots...":         "trailing dots",
+		"":                         "_",
+		strings.Repeat("é", 100):   strings.Repeat("é", 75),
+	}
+	for in, want := range cases {
+		if got := Clean(in); got != want {
+			t.Errorf("Clean(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestBuild(t *testing.T) {
+	a := tags{"ALBUMARTIST": "Muse", "ALBUM": "Absolution", "DATE": "2003"}
+	with := func(base tags, kv ...string) tags {
+		out := tags{}
+		for k, v := range base {
+			out[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			out[kv[i]] = kv[i+1]
+		}
+		return out
+	}
+	items := []*library.Item{
+		item(1, "dl/Muse - Absolution (2003) [FLAC]/01. intro.flac", with(a, "TITLE", "Intro", "TRACKNUMBER", "1")),
+		item(2, "dl/Muse - Absolution (2003) [FLAC]/02. apocalypse.flac", with(a, "TITLE", "Apocalypse Please", "TRACKNUMBER", "2/14")),
+		item(3, "dl/Muse - Absolution (2003) [FLAC]/Artwork/hidden-track.flac", with(a, "TITLE", "Hidden", "TRACKNUMBER", "15")),
+		item(4, "dl/Muse - Absolution (Deluxe Edition)/01.flac", with(a, "TITLE", "Intro", "TRACKNUMBER", "1")),
+		item(5, "dl/Absolution 24bit/01.flac", with(a, "TITLE", "Intro", "TRACKNUMBER", "1")),
+		item(6, "Pink Floyd/The Wall/CD1/01.flac", tags{"ALBUMARTIST": "Pink Floyd", "ALBUM": "The Wall", "DATE": "1979", "TITLE": "In the Flesh?", "TRACKNUMBER": "1", "DISCNUMBER": "1"}),
+		item(7, "Pink Floyd/The Wall/CD2/01.flac", tags{"ALBUMARTIST": "Pink Floyd", "ALBUM": "The Wall", "DATE": "1979", "TITLE": "Hey You", "TRACKNUMBER": "1", "DISCNUMBER": "2"}),
+		item(8, "QOTSA/x/01.mp3", tags{"ARTIST": "Queens of the Stone Age", "ALBUM": "...Like Clockwork", "DATE": "2013", "TITLE": "Keep Your Eyes Peeled", "TRACKNUMBER": "1"}),
+		item(9, "Comp/a.mp3", tags{"ARTIST": "X", "ALBUM": "Hits", "COMPILATION": "1", "TITLE": "Same"}),
+		item(10, "Comp/b.mp3", tags{"ARTIST": "Y", "ALBUM": "Hits", "COMPILATION": "1", "TITLE": "Same"}),
+		item(11, "loose/untagged.mp3", tags{"TITLE": "x"}),
+		item(12, "root.mp3", tags{"ALBUM": "A", "TITLE": "r"}),
+		item(13, "Done/Album (2001)/01 - Song.flac", tags{"ALBUMARTIST": "Done", "ALBUM": "Album", "DATE": "2001", "TITLE": "Song", "TRACKNUMBER": "1"}),
+		item(14, "SHM/Save the World (2011)/01 - Save the World.flac", tags{"ALBUMARTIST": "Swedish House Mafia feat. John Martin", "ALBUM": "Save the World", "DATE": "2011", "TITLE": "Save the World", "TRACKNUMBER": "01"}),
+		item(15, "Max Richter/The Blue Notebooks (2004)/01 - Richter - The Blue Notebooks.flac", tags{"ALBUMARTIST": "Max Richter", "ALBUM": "The Blue Notebooks", "YEAR": "2004-02-26", "TITLE": "Richter - The Blue Notebooks", "TRACKNUMBER": "1"}),
+	}
+	files := []string{
+		"dl/Muse - Absolution (2003) [FLAC]/01. intro.lrc",
+		"dl/Muse - Absolution (2003) [FLAC]/cover.jpg",
+		"dl/Muse - Absolution (2003) [FLAC]/rip.log",
+		"dl/Muse - Absolution (2003) [FLAC]/stray.mp3",
+	}
+	for _, it := range items {
+		files = append(files, it.Path)
+	}
+	sort.Strings(files)
+	p := Build(items, files, disc)
+	got := moves(p)
+	want := map[string]string{
+		"dl/Muse - Absolution (2003) [FLAC]/01. intro.flac":            "Muse/Absolution (2003)/01 - Intro.flac",
+		"dl/Muse - Absolution (2003) [FLAC]/01. intro.lrc":             "Muse/Absolution (2003)/01 - Intro.lrc",
+		"dl/Muse - Absolution (2003) [FLAC]/02. apocalypse.flac":       "Muse/Absolution (2003)/02 - Apocalypse Please.flac",
+		"dl/Muse - Absolution (2003) [FLAC]/Artwork/hidden-track.flac": "Muse/Absolution (2003)/15 - Hidden.flac",
+		"dl/Muse - Absolution (2003) [FLAC]/cover.jpg":                 "Muse/Absolution (2003)/cover.jpg",
+		"dl/Muse - Absolution (Deluxe Edition)/01.flac":                "Muse/Absolution (2003) (Deluxe Edition)/01 - Intro.flac",
+		"dl/Absolution 24bit/01.flac":                                  "Muse/Absolution (2003) [FLAC 16-44.1]/01 - Intro.flac",
+		"Pink Floyd/The Wall/CD1/01.flac":                              "Pink Floyd/The Wall (1979)/1-01 - In the Flesh.flac",
+		"Pink Floyd/The Wall/CD2/01.flac":                              "Pink Floyd/The Wall (1979)/2-01 - Hey You.flac",
+		"QOTSA/x/01.mp3":                                               "Queens of the Stone Age/Like Clockwork (2013)/01 - Keep Your Eyes Peeled.mp3",
+		"Comp/a.mp3":                                                   "Various Artists/Hits/Same.mp3",
+		"Comp/b.mp3":                                                   "Various Artists/Hits/Same (2).mp3",
+		"SHM/Save the World (2011)/01 - Save the World.flac":           "Swedish House Mafia/Save the World (2011)/01 - Save the World.flac",
+	}
+	for src, dst := range want {
+		if got[src] != dst {
+			t.Errorf("%s\n  got  %q\n  want %q", src, got[src], dst)
+		}
+	}
+	for src := range got {
+		if _, ok := want[src]; !ok {
+			t.Errorf("unexpected move %s -> %s", src, got[src])
+		}
+	}
+	notes := map[string]string{}
+	for _, n := range p.Notes {
+		notes[n.Path] = n.Kind
+	}
+	for path, kind := range map[string]string{"loose/untagged.mp3": "untagged", "root.mp3": "library_root",
+		"dl/Muse - Absolution (2003) [FLAC]/stray.mp3": "audio_not_indexed"} {
+		if notes[path] != kind {
+			t.Errorf("note %s = %q, want %q", path, notes[path], kind)
+		}
+	}
+
+	// Applying the plan's result again plans nothing.
+	var after []*library.Item
+	for _, it := range items {
+		c := *it
+		if d, ok := got[it.Path]; ok {
+			c.Path = d
+		}
+		after = append(after, &c)
+	}
+	if again := Build(after, nil, disc); len(again.Releases) != 0 {
+		t.Errorf("rerun plans %d releases: %+v", len(again.Releases), again.Releases)
+	}
+}
+
+func write(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for rel, content := range files {
+		p := filepath.Join(root, rel)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func exists(root, rel string) bool {
+	_, err := os.Lstat(filepath.Join(root, rel))
+	return err == nil
+}
+
+func TestApplyUndo(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, map[string]string{"src/a.flac": "a", "src/b.flac": "b", "taken/x.flac": "x"})
+	p := &Plan{Releases: []Release{{Source: "src", Dest: "dst", Moves: []Move{{"src/a.flac", "dst/01 - A.flac"}, {"src/b.flac", "dst/02 - B.flac"}}}}}
+
+	var log bytes.Buffer
+	var seen []Move
+	n, err := Apply(root, p, &log, func(m Move) error { seen = append(seen, m); return nil })
+	if err != nil || n != 2 || len(seen) != 2 {
+		t.Fatalf("Apply = %d, %v (callbacks %d)", n, err, len(seen))
+	}
+	if exists(root, "src") || !exists(root, "dst/02 - B.flac") {
+		t.Error("files not moved or empty source not pruned")
+	}
+	if n, err := Undo(root, bytes.NewReader(log.Bytes()), nil); err != nil || n != 2 {
+		t.Fatalf("Undo = %d, %v", n, err)
+	}
+	if !exists(root, "src/a.flac") || exists(root, "dst") {
+		t.Error("undo did not restore")
+	}
+
+	bad := &Plan{Releases: []Release{{Moves: []Move{{"src/a.flac", "taken/x.flac"}, {"gone.flac", "y.flac"}}}}}
+	if err := Check(root, bad); err == nil || !strings.Contains(err.Error(), "destination taken") || !strings.Contains(err.Error(), "missing source") {
+		t.Errorf("Check = %v", err)
+	}
+	if _, err := Apply(root, bad, &log, nil); err == nil || !exists(root, "src/a.flac") {
+		t.Error("Apply ran a plan that failed pre-flight")
+	}
+}
+
+func TestLean(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, map[string]string{
+		"A/Album/01 - X.flac":     "a",
+		"A/Album/01 - X.lrc":      "l",
+		"A/Album/orphan.lrc":      "l",
+		"A/Album/Folder.jpg":      "small",
+		"A/Album/Scans/Front.jpg": "a bigger front image",
+		"A/Album/proof.jpg":       "p",
+		"A/Album/rip.log":         "log",
+		"A/Album/info.nfo":        "nfo",
+		"A/Album/keep.txt":        "k",
+		"B/Rip/image.flac":        "f",
+		"B/Rip/image.cue":         "FILE \"image.flac\" WAVE\n  TRACK 01 AUDIO\n  TRACK 02 AUDIO\n",
+		"B/Rip/notes.txt":         "n",
+		"C/NoCover/01.mp3":        "m",
+		"junk-at-root.txt":        "j",
+		".hidden/file":            "h",
+	})
+	lp, err := PlanLean(root, nil, []string{"keep.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(lp.Delete)
+	want := []string{"A/Album/Scans/Front.jpg", "A/Album/info.nfo", "A/Album/orphan.lrc", "A/Album/proof.jpg", "A/Album/rip.log", "junk-at-root.txt"}
+	if strings.Join(lp.Delete, ",") != strings.Join(want, ",") {
+		t.Errorf("delete = %v\nwant     %v", lp.Delete, want)
+	}
+	if len(lp.Renames) != 1 || lp.Renames[0] != (Rename{"A/Album/Folder.jpg", "A/Album/cover.jpg"}) {
+		t.Errorf("renames = %v", lp.Renames)
+	}
+	if len(lp.Rips) != 1 || lp.Rips[0] != "B/Rip" {
+		t.Errorf("rips = %v", lp.Rips)
+	}
+	if len(lp.NoCover) != 1 || lp.NoCover[0] != "C/NoCover" {
+		t.Errorf("no cover = %v", lp.NoCover)
+	}
+	if err := ApplyLean(root, lp, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"A/Album/cover.jpg", "A/Album/01 - X.lrc", "A/Album/keep.txt", "B/Rip/notes.txt", ".hidden/file"} {
+		if !exists(root, rel) {
+			t.Errorf("%s was removed", rel)
+		}
+	}
+	if exists(root, "A/Album/Scans") {
+		t.Error("emptied Scans/ not pruned")
+	}
+}

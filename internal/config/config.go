@@ -12,13 +12,35 @@ import (
 )
 
 type Config struct {
-	Directory string `yaml:"directory"`
-	Library   string `yaml:"library"`
-	Workers   int    `yaml:"workers"`
-	Scan      Scan   `yaml:"scan"`
-	HTTP      HTTP   `yaml:"http"`
-	Art       Art    `yaml:"art"`
-	Lyrics    Lyrics `yaml:"lyrics"`
+	Directory string    `yaml:"directory"`
+	Library   string    `yaml:"library"`
+	Workers   int       `yaml:"workers"`
+	Scan      Scan      `yaml:"scan"`
+	HTTP      HTTP      `yaml:"http"`
+	Art       Art       `yaml:"art"`
+	Lyrics    Lyrics    `yaml:"lyrics"`
+	Tidy      Tidy      `yaml:"tidy"`
+	Split     Split     `yaml:"split"`
+	Navidrome Navidrome `yaml:"navidrome"`
+}
+
+type Tidy struct {
+	// Globs (relative path or base name) that lean never deletes.
+	Keep        []string `yaml:"keep"`
+	MaxReleases int      `yaml:"max_releases"`
+}
+
+type Split struct {
+	// Where source rips go after a verified split; must be outside the library.
+	Originals string `yaml:"originals"`
+}
+
+// Navidrome is optional. When set, tidy runs a scan right before and right
+// after moving files so Navidrome re-links them and keeps their history.
+type Navidrome struct {
+	URL      string `yaml:"url"`
+	User     string `yaml:"user"`
+	Password string `yaml:"password"`
 }
 
 type Scan struct {
@@ -80,7 +102,7 @@ func Default() *Config {
 		Scan: Scan{
 			Extensions:    []string{"mp3", "flac", "m4a", "mp4", "m4b", "aac", "alac", "ogg", "oga", "opus", "wav", "aif", "aiff", "wma", "ape", "wv", "mpc", "dsf", "dff"},
 			Ignore:        []string{".*", "@eaDir", "#recycle", "lost+found"},
-			DiscFolder:    `(?i)^(cd|dis[ck])[\s._-]*\d+\b`,
+			DiscFolder:    `(?i)^(cd|dis[ck]|side)[\s._#-]*\d+\b`,
 			PruneMaxRatio: 0.5,
 		},
 		HTTP: HTTP{
@@ -112,6 +134,7 @@ func Default() *Config {
 			RecheckDays:  7,
 			Similarity:   0.9,
 		},
+		Tidy: Tidy{MaxReleases: 40},
 		Lyrics: Lyrics{
 			Plain:        true,
 			SkipEmbedded: "synced",
@@ -180,6 +203,9 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Art.LastFMKey == "" {
 		cfg.Art.LastFMKey = os.Getenv("SLEEVE_LASTFM_KEY")
+	}
+	if cfg.Navidrome.Password == "" {
+		cfg.Navidrome.Password = os.Getenv("SLEEVE_NAVIDROME_PASSWORD")
 	}
 	if cfg.Art.FanartKey == "" {
 		cfg.Art.FanartKey = os.Getenv("SLEEVE_FANARTTV_KEY")

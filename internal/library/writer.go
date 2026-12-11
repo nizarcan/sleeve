@@ -36,6 +36,22 @@ ON CONFLICT(dir, key) DO UPDATE SET art_status=excluded.art_status, art_source=e
 	})
 }
 
+// RenameItem follows a file move so its state survives.
+func (w *Writer) RenameItem(from, to string) error {
+	return w.add(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE items SET path = ? WHERE path = ?`, to, from)
+		return err
+	})
+}
+
+// RenameAlbumDir moves art state along with an album folder.
+func (w *Writer) RenameAlbumDir(from, to string) error {
+	return w.add(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE OR IGNORE albums SET dir = ? WHERE dir = ?`, to, from)
+		return err
+	})
+}
+
 func (w *Writer) add(fn func(*sql.Tx) error) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()

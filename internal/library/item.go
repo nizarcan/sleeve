@@ -72,11 +72,22 @@ func (it *Item) Disc() (int, int) {
 	return n, t
 }
 
+// Year follows Navidrome: recording date, then release date, then original date.
 func (it *Item) Year() int {
-	if y := text.Year(it.Tag("DATE")); y > 0 {
-		return y
+	for _, k := range []string{"DATE", "RECORDINGDATE", "YEAR", "RELEASEDATE", "ORIGINALDATE", "ORIGINALYEAR"} {
+		if y := text.Year(it.Tag(k)); y > 0 {
+			return y
+		}
 	}
-	return text.Year(it.Tag("ORIGINALDATE"))
+	return 0
+}
+
+// Navidrome's default separators for single-valued ARTIST/ALBUMARTIST tags.
+var artistSplit = regexp.MustCompile(`(?i) / | feat\.? | ft\.? |; `)
+
+// FirstArtist returns the first of possibly several artists in a tag value.
+func FirstArtist(s string) string {
+	return strings.TrimSpace(artistSplit.Split(s, 2)[0])
 }
 
 var syncedRe = regexp.MustCompile(`\[\d{1,3}:\d{2}([.:]\d{1,3})?\]`)

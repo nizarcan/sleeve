@@ -36,6 +36,10 @@ commands:
   scan     index new and changed files, drop vanished ones
   art      write cover art for albums that have none
   lyrics   write .lrc lyrics next to tracks that have none
+  tidy     rename into <Album Artist>/<Album> (<Year>)/NN - Title, drop extras
+           (dry run; --apply to act, --undo FILE to revert)
+  split    split a single-file rip by its cue sheet (needs ffmpeg);
+           without DIR, list unsplit rips
   ls       list items (-a albums) with -f '$albumartist - $album'
   stats    library summary
   missing  albums with gaps in their track numbers
@@ -92,6 +96,7 @@ func run() int {
 	commands := map[string]func(context.Context, *app, []string) error{
 		"run": cmdRun, "scan": cmdScan, "art": cmdArt, "lyrics": cmdLyrics,
 		"ls": cmdList, "stats": cmdStats, "missing": cmdMissing, "dupes": cmdDupes,
+		"tidy": cmdTidy, "split": cmdSplit,
 	}
 
 	cfg, err := config.Load(*cfgPath)
@@ -101,7 +106,7 @@ func run() int {
 	}
 	if cmd == "config" {
 		shown := *cfg
-		for _, k := range []*string{&shown.Art.LastFMKey, &shown.Art.FanartKey} {
+		for _, k := range []*string{&shown.Art.LastFMKey, &shown.Art.FanartKey, &shown.Navidrome.Password} {
 			if *k != "" {
 				*k = "(set)"
 			}
