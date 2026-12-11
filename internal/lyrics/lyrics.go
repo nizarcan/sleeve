@@ -18,6 +18,7 @@ import (
 	"github.com/nizarcan/sleeve/internal/fsutil"
 	"github.com/nizarcan/sleeve/internal/httpx"
 	"github.com/nizarcan/sleeve/internal/library"
+	"github.com/nizarcan/sleeve/internal/progress"
 	"github.com/nizarcan/sleeve/internal/text"
 )
 
@@ -66,6 +67,18 @@ func (f *Fetcher) Run(ctx context.Context, items []*library.Item, opt Options, w
 		res Result
 		wg  sync.WaitGroup
 	)
+	total := 0
+	for _, it := range items {
+		if it.Error == "" {
+			total++
+		}
+	}
+	prog := progress.Start("lyrics", total, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return res.String()
+	})
+	defer prog.Stop()
 	jobs := make(chan *library.Item)
 	for range max(workers, 1) {
 		wg.Add(1)
@@ -96,6 +109,7 @@ func (f *Fetcher) Run(ctx context.Context, items []*library.Item, opt Options, w
 					res.Errors++
 				}
 				mu.Unlock()
+				prog.Add()
 			}
 		}()
 	}

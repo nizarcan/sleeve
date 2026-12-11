@@ -18,6 +18,7 @@ import (
 
 	"github.com/nizarcan/sleeve/internal/config"
 	"github.com/nizarcan/sleeve/internal/library"
+	"github.com/nizarcan/sleeve/internal/progress"
 )
 
 type Options struct {
@@ -133,8 +134,11 @@ func Run(ctx context.Context, cfg *config.Config, db *library.DB, opt Options) (
 		pending = 0
 		return err
 	}
+	prog := progress.Start("scan", len(todo), nil)
+	defer prog.Stop()
 	newDirs := map[string]int{}
 	for it := range results {
+		prog.Add()
 		if it.Error != "" {
 			res.Errors++
 			slog.Warn("unreadable", "path", it.Path, "err", it.Error)

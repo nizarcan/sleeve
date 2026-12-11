@@ -18,6 +18,7 @@ import (
 	"github.com/nizarcan/sleeve/internal/fsutil"
 	"github.com/nizarcan/sleeve/internal/httpx"
 	"github.com/nizarcan/sleeve/internal/library"
+	"github.com/nizarcan/sleeve/internal/progress"
 )
 
 const (
@@ -94,6 +95,12 @@ func (f *Fetcher) Run(ctx context.Context, albums []*library.Album, opt Options,
 		res Result
 		wg  sync.WaitGroup
 	)
+	prog := progress.Start("art", len(albums), func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return res.String()
+	})
+	defer prog.Stop()
 	jobs := make(chan *library.Album)
 	for range max(workers, 1) {
 		wg.Add(1)
@@ -122,6 +129,7 @@ func (f *Fetcher) Run(ctx context.Context, albums []*library.Album, opt Options,
 					res.Errors++
 				}
 				mu.Unlock()
+				prog.Add()
 			}
 		}()
 	}
