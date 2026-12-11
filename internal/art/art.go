@@ -98,6 +98,7 @@ func (f *Fetcher) Run(ctx context.Context, albums []*library.Album, opt Options,
 		res Result
 		wg  sync.WaitGroup
 	)
+	w := f.db.Writer()
 	prog := progress.Start("art", len(albums), func() string {
 		mu.Lock()
 		defer mu.Unlock()
@@ -110,7 +111,7 @@ func (f *Fetcher) Run(ctx context.Context, albums []*library.Album, opt Options,
 		go func() {
 			defer wg.Done()
 			for a := range jobs {
-				status := f.album(ctx, a, opt)
+				status := f.album(ctx, w, a, opt)
 				mu.Lock()
 				res.Albums++
 				switch status {
@@ -146,10 +147,14 @@ feed:
 	}
 	close(jobs)
 	wg.Wait()
+	if err := w.Flush(); err != nil {
+		slog.Error("art state", "err", err)
+		res.Errors++
+	}
 	return res
 }
 
-func (f *Fetcher) album(ctx context.Context, a *library.Album, opt Options) string {
+func (f *Fetcher) album(ctx context.Context, w *library.Writer, a *library.Album, opt Options) string {
 	dir := filepath.Join(f.root, filepath.FromSlash(a.Dir))
 	if opt.URL != "" {
 		a.State.ArtURL = opt.URL
@@ -159,12 +164,16 @@ func (f *Fetcher) album(ctx context.Context, a *library.Album, opt Options) stri
 		return status
 	}
 	prev := a.State
+	if status == StatusPresent && prev.ArtStatus == StatusFound {
+		// Keep which source supplied the cover we wrote.
+		return status
+	}
 	a.State.ArtStatus = status
 	if status == StatusFound || status == StatusNotFound {
 		a.State.ArtChecked = time.Now().Unix()
 	}
 	if a.State != prev {
-		if err := f.db.SetAlbumState(a); err != nil {
+		if err := w.SetAlbumState(a.Dir, a.Key, a.State); err != nil {
 			slog.Error("art state", "album", a.Dir, "err", err)
 		}
 	}

@@ -72,6 +72,7 @@ func (f *Fetcher) Run(ctx context.Context, items []*library.Item, opt Options, w
 		res Result
 		wg  sync.WaitGroup
 	)
+	w := f.db.Writer()
 	total := 0
 	for _, it := range items {
 		if it.Error == "" {
@@ -90,7 +91,7 @@ func (f *Fetcher) Run(ctx context.Context, items []*library.Item, opt Options, w
 		go func() {
 			defer wg.Done()
 			for it := range jobs {
-				status := f.item(ctx, it, opt)
+				status := f.item(ctx, w, it, opt)
 				mu.Lock()
 				res.Tracks++
 				switch status {
@@ -131,6 +132,10 @@ feed:
 	}
 	close(jobs)
 	wg.Wait()
+	if err := w.Flush(); err != nil {
+		slog.Error("lyrics state", "err", err)
+		res.Errors++
+	}
 	return res
 }
 
@@ -139,16 +144,26 @@ func LRCPath(root string, it *library.Item) string {
 	return strings.TrimSuffix(p, filepath.Ext(p)) + ".lrc"
 }
 
-func (f *Fetcher) item(ctx context.Context, it *library.Item, opt Options) string {
+func (f *Fetcher) item(ctx context.Context, w *library.Writer, it *library.Item, opt Options) string {
 	status := f.resolve(ctx, it, opt)
-	if status == statusCached || opt.DryRun ||
-		status == it.LyricsStatus && (status == StatusPresent || status == StatusEmbedded) {
+	if status == statusCached || opt.DryRun || unchanged(it.LyricsStatus, status) {
 		return status
 	}
-	if err := f.db.SetLyrics(it.ID, status, time.Now()); err != nil {
+	if err := w.SetLyrics(it.ID, status, time.Now()); err != nil {
 		slog.Error("lyrics state", "path", it.Path, "err", err)
 	}
 	return status
+}
+
+// unchanged keeps how lyrics arrived (synced/plain) once the .lrc is present.
+func unchanged(stored, status string) bool {
+	switch status {
+	case StatusPresent:
+		return stored == StatusPresent || stored == StatusSynced || stored == StatusPlain
+	case StatusEmbedded:
+		return stored == StatusEmbedded
+	}
+	return false
 }
 
 func (f *Fetcher) resolve(ctx context.Context, it *library.Item, opt Options) string {

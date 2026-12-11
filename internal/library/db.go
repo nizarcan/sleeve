@@ -139,11 +139,6 @@ func (t *Tx) Delete(path string) error {
 	return err
 }
 
-func (d *DB) SetLyrics(id int64, status string, at time.Time) error {
-	_, err := d.db.Exec(`UPDATE items SET lyrics_status = ?, lyrics_checked = ? WHERE id = ?`, status, at.Unix(), id)
-	return err
-}
-
 func (d *DB) AlbumStates() (map[[2]string]AlbumState, error) {
 	rows, err := d.db.Query(`SELECT dir, key, art_status, art_source, art_checked, art_url FROM albums`)
 	if err != nil {
@@ -160,15 +155,6 @@ func (d *DB) AlbumStates() (map[[2]string]AlbumState, error) {
 		out[[2]string{dir, key}] = s
 	}
 	return out, rows.Err()
-}
-
-func (d *DB) SetAlbumState(a *Album) error {
-	_, err := d.db.Exec(`
-INSERT INTO albums (dir, key, art_status, art_source, art_checked, art_url) VALUES (?, ?, ?, ?, ?, ?)
-ON CONFLICT(dir, key) DO UPDATE SET art_status=excluded.art_status, art_source=excluded.art_source,
-	art_checked=excluded.art_checked, art_url=excluded.art_url`,
-		a.Dir, a.Key, a.State.ArtStatus, a.State.ArtSource, a.State.ArtChecked, a.State.ArtURL)
-	return err
 }
 
 // PruneAlbumStates drops state for albums that no longer exist.

@@ -211,6 +211,17 @@ func TestFlow(t *testing.T) {
 	if c := a.http.Counts(); c != "" {
 		t.Errorf("second run made requests: %s", c)
 	}
+	items, albums, _ = a.load()
+	for _, it := range items {
+		if strings.HasSuffix(it.Path, "01 Synced.flac") && it.LyricsStatus != lyrics.StatusSynced {
+			t.Errorf("second run rewrote lyrics status to %q", it.LyricsStatus)
+		}
+	}
+	for _, al := range albums {
+		if al.Dir == "Artist B/Album Two" && (al.State.ArtStatus != art.StatusFound || al.State.ArtSource != "deezer") {
+			t.Errorf("second run rewrote art state to %+v", al.State)
+		}
+	}
 
 	// Vanished files are pruned; changed files re-read.
 	os.Remove(a1)
