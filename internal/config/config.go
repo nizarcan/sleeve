@@ -1,0 +1,152 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+type Config struct {
+	Directory string `yaml:"directory"`
+	Library   string `yaml:"library"`
+	Workers   int    `yaml:"workers"`
+	Scan      Scan   `yaml:"scan"`
+	HTTP      HTTP   `yaml:"http"`
+	Art       Art    `yaml:"art"`
+	Lyrics    Lyrics `yaml:"lyrics"`
+}
+
+type Scan struct {
+	Extensions []string `yaml:"extensions"`
+	// Glob patterns matched against file and directory base names.
+	Ignore []string `yaml:"ignore"`
+	// Directories matching this regex are folded into their parent album.
+	DiscFolder string `yaml:"disc_folder"`
+	// Refuse to prune when more than this fraction of the library vanished.
+	PruneMaxRatio float64 `yaml:"prune_max_ratio"`
+}
+
+type Limit struct {
+	Rate        float64 `yaml:"rate"`
+	Burst       int     `yaml:"burst"`
+	Concurrency int     `yaml:"concurrency"`
+}
+
+type HTTP struct {
+	UserAgent string           `yaml:"user_agent"`
+	Timeout   time.Duration    `yaml:"timeout"`
+	Retries   int              `yaml:"retries"`
+	Global    Limit            `yaml:"global"`
+	Providers map[string]Limit `yaml:"providers"`
+}
+
+type Art struct {
+	Sources []string `yaml:"sources"`
+	// Output file written into the album directory.
+	Filename string `yaml:"filename"`
+	// Sidecar base names that already count as album art (case-insensitive).
+	Names []string `yaml:"names"`
+	// Local images the filesystem source may adopt (regex on base name).
+	LocalPattern string  `yaml:"local_pattern"`
+	MaxWidth     int     `yaml:"max_width"`
+	MinWidth     int     `yaml:"min_width"`
+	Quality      int     `yaml:"quality"`
+	SkipEmbedded bool    `yaml:"skip_embedded"`
+	RecheckDays  int     `yaml:"recheck_days"`
+	Similarity   float64 `yaml:"similarity"`
+	LastFMKey    string  `yaml:"lastfm_key"`
+	FanartKey    string  `yaml:"fanarttv_key"`
+}
+
+type Lyrics struct {
+	// Write plain lyrics to .lrc when no synced version exists.
+	Plain bool `yaml:"plain"`
+	// Skip tracks with embedded lyrics: "synced", "any" or "none".
+	SkipEmbedded string  `yaml:"skip_embedded"`
+	RecheckDays  int     `yaml:"recheck_days"`
+	Tolerance    int     `yaml:"duration_tolerance"`
+	Similarity   float64 `yaml:"similarity"`
+}
+
+func Default() *Config {
+	return &Config{
+		Directory: "/music",
+		Library:   "/state/sleeve.db",
+		Workers:   runtime.NumCPU(),
+		Scan: Scan{
+			Extensions:    []string{"mp3", "flac", "m4a", "mp4", "m4b", "aac", "alac", "ogg", "oga", "opus", "wav", "aif", "aiff", "wma", "ape", "wv", "mpc", "dsf", "dff"},
+			Ignore:        []string{".*", "@eaDir", "#recycle", "lost+found"},
+			DiscFolder:    `(?i)^(cd|dis[ck])[\s._-]*\d+\b`,
+			PruneMaxRatio: 0.5,
+		},
+		HTTP: HTTP{
+			UserAgent: "sleeve/{version} ( https://github.com/nizarcan/sleeve )",
+			Timeout:   30 * time.Second,
+			Retries:   3,
+			Global:    Limit{Rate: 20, Burst: 5, Concurrency: 8},
+			// Documented limits, with headroom; all clients share the home IP.
+			Providers: map[string]Limit{
+				"lrclib":          {Rate: 1.25, Burst: 5, Concurrency: 1}, // ~90/min per IP, burst ~28 (measured)
+				"musicbrainz":     {Rate: 0.9, Burst: 1, Concurrency: 1},  // 1/s per IP
+				"coverartarchive": {Rate: 2, Burst: 2},                    // no published limit
+				"deezer":          {Rate: 5, Burst: 5},                    // 50 per 5s
+				"itunes":          {Rate: 0.3, Burst: 1, Concurrency: 1},  // ~20/min
+				"lastfm":          {Rate: 2, Burst: 2},                    // 5/s averaged over 5 min
+				"fanarttv":        {Rate: 2, Burst: 2},
+				"url":             {Rate: 1, Burst: 1},
+			},
+		},
+		Art: Art{
+			Sources:      []string{"filesystem", "coverartarchive", "musicbrainz", "deezer", "itunes", "fanarttv", "lastfm"},
+			Filename:     "cover.jpg",
+			Names:        []string{"cover", "folder", "front"},
+			LocalPattern: `(?i)\b(cover|front|folder|album|art)\b`,
+			MaxWidth:     1200,
+			MinWidth:     300,
+			Quality:      90,
+			SkipEmbedded: true,
+			RecheckDays:  7,
+			Similarity:   0.9,
+		},
+		Lyrics: Lyrics{
+			Plain:        true,
+			SkipEmbedded: "synced",
+			RecheckDays:  7,
+			Tolerance:    2,
+			Similarity:   0.85,
+		},
+	}
+}
+
+// Load reads path over the defaults. Environment variables in the file are
+// expanded, so API keys can come from secrets. An empty path yields defaults.
+func Load(path string) (*Config, error) {
+	cfg := Default()
+	if path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if err := yaml.Unmarshal([]byte(os.ExpandEnv(string(raw))), cfg); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	if cfg.Workers < 1 {
+		cfg.Workers = 1
+	}
+	if cfg.Art.LastFMKey == "" {
+		cfg.Art.LastFMKey = os.Getenv("SLEEVE_LASTFM_KEY")
+	}
+	if cfg.Art.FanartKey == "" {
+		cfg.Art.FanartKey = os.Getenv("SLEEVE_FANARTTV_KEY")
+	}
+	switch cfg.Lyrics.SkipEmbedded {
+	case "synced", "any", "none":
+	default:
+		return nil, fmt.Errorf("lyrics.skip_embedded: want synced, any or none, got %q", cfg.Lyrics.SkipEmbedded)
+	}
+	return cfg, nil
+}

@@ -1,0 +1,135 @@
+// Package query implements beets-style queries:
+//
+//	word            substring of any default field
+//	field:value     case-insensitive substring
+//	field:=value    case-insensitive equality ("field:=" matches empty)
+//	field::regex    regular expression
+//	field:1990..1999, field:..3, field:300..   numeric range
+//	^term, -term    negation
+//
+// Terms are ANDed.
+package query
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+type Getter interface{ Field(string) string }
+
+type term struct {
+	field string
+	neg   bool
+	match func(string) bool
+}
+
+type Query struct {
+	terms    []term
+	defaults []string
+}
+
+func Parse(args []string, defaults ...string) (*Query, error) {
+	q := &Query{defaults: defaults}
+	for _, raw := range args {
+		if raw == "" {
+			continue
+		}
+		t := term{}
+		if raw[0] == '^' || raw[0] == '-' && len(raw) > 1 {
+			t.neg = true
+			raw = raw[1:]
+		}
+		field, val, hasField := strings.Cut(raw, ":")
+		if !hasField || !validField(field) {
+			field, val = "", raw
+		}
+		t.field = strings.ToLower(field)
+		m, err := matcher(val)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", raw, err)
+		}
+		t.match = m
+		q.terms = append(q.terms, t)
+	}
+	return q, nil
+}
+
+var fieldRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func validField(s string) bool { return fieldRe.MatchString(s) }
+
+func matcher(val string) (func(string) bool, error) {
+	switch {
+	case strings.HasPrefix(val, ":"):
+		re, err := regexp.Compile(val[1:])
+		if err != nil {
+			return nil, err
+		}
+		return re.MatchString, nil
+	case strings.HasPrefix(val, "="):
+		want := strings.ToLower(val[1:])
+		return func(s string) bool { return strings.ToLower(s) == want }, nil
+	}
+	if lo, hi, ok := strings.Cut(val, ".."); ok {
+		l, lerr := parseBound(lo)
+		h, herr := parseBound(hi)
+		if lerr == nil && herr == nil && (lo != "" || hi != "") {
+			return func(s string) bool {
+				n, err := strconv.ParseFloat(s, 64)
+				if err != nil {
+					return false
+				}
+				return (lo == "" || n >= l) && (hi == "" || n <= h)
+			}, nil
+		}
+	}
+	want := strings.ToLower(val)
+	return func(s string) bool { return strings.Contains(strings.ToLower(s), want) }, nil
+}
+
+func parseBound(s string) (float64, error) {
+	if s == "" {
+		return 0, nil
+	}
+	return strconv.ParseFloat(s, 64)
+}
+
+func (q *Query) Empty() bool { return q == nil || len(q.terms) == 0 }
+
+func (q *Query) Match(g Getter) bool {
+	if q == nil {
+		return true
+	}
+	for _, t := range q.terms {
+		var ok bool
+		if t.field == "" {
+			for _, f := range q.defaults {
+				if t.match(g.Field(f)) {
+					ok = true
+					break
+				}
+			}
+		} else {
+			ok = t.match(g.Field(t.field))
+		}
+		if ok == t.neg {
+			return false
+		}
+	}
+	return true
+}
+
+func Filter[T Getter](q *Query, in []T) []T {
+	if q.Empty() {
+		return in
+	}
+	var out []T
+	for _, v := range in {
+		if q.Match(v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
