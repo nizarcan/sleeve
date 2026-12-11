@@ -70,6 +70,8 @@ func fakeServices(t *testing.T) *httptest.Server {
 			writeJSON(w, map[string]any{"syncedLyrics": nil, "plainLyrics": "just words"})
 		case "Instr":
 			writeJSON(w, map[string]any{"instrumental": true})
+		case "Too Long":
+			http.Error(w, "bad duration", http.StatusBadRequest)
 		default:
 			http.NotFound(w, r)
 		}
@@ -135,6 +137,7 @@ func TestFlow(t *testing.T) {
 	os.WriteFile(filepath.Join(root, "Artist C/Album Three/01.lrc"), []byte("mine"), 0o644)
 	tr("Artist C/Album Four/01.mp3", map[string]string{"ARTIST": "Artist C", "ALBUM": "Album Four", "TITLE": "Searchable"})
 	tr("Loose/x.mp3", map[string]string{"TITLE": "Synced", "ARTIST": "Someone"})
+	tr("Loose/mix.mp3", map[string]string{"TITLE": "Too Long", "ARTIST": "Someone"})
 	os.WriteFile(filepath.Join(root, "Loose/broken.flac"), []byte("not audio"), 0o644)
 	os.MkdirAll(filepath.Join(root, ".hidden"), 0o755)
 	os.WriteFile(filepath.Join(root, ".hidden/h.mp3"), []byte("x"), 0o644)
@@ -146,8 +149,8 @@ func TestFlow(t *testing.T) {
 	}
 
 	items, albums, _ := a.load()
-	if len(items) != 8 {
-		t.Fatalf("items = %d, want 8 (hidden skipped, broken kept as error)", len(items))
+	if len(items) != 9 {
+		t.Fatalf("items = %d, want 9 (hidden skipped, broken kept as error)", len(items))
 	}
 	status := map[string]string{}
 	for _, al := range albums {
@@ -192,6 +195,9 @@ func TestFlow(t *testing.T) {
 		if strings.HasSuffix(it.Path, "03 Instr.flac") && it.LyricsStatus != lyrics.StatusInstrumental {
 			t.Errorf("instrumental status = %q", it.LyricsStatus)
 		}
+		if strings.HasSuffix(it.Path, "mix.mp3") && it.LyricsStatus != lyrics.StatusNotFound {
+			t.Errorf("rejected lookup status = %q, want notfound", it.LyricsStatus)
+		}
 		if strings.HasSuffix(it.Path, "broken.flac") && it.Error == "" {
 			t.Error("broken file has no error")
 		}
@@ -213,7 +219,7 @@ func TestFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	items, _, _ = a.load()
-	if len(items) != 7 {
+	if len(items) != 8 {
 		t.Errorf("after delete: %d items", len(items))
 	}
 	for _, it := range items {

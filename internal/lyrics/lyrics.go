@@ -45,6 +45,11 @@ type Result struct {
 	Tracks, Present, Embedded, Synced, Plain, Instrumental, NotFound, Cached, Untagged, Errors int
 }
 
+// Attempted counts tracks that needed a lookup.
+func (r Result) Attempted() int {
+	return r.Synced + r.Plain + r.Instrumental + r.NotFound + r.Errors
+}
+
 func (r Result) String() string {
 	return fmt.Sprintf("tracks=%d present=%d embedded=%d synced=%d plain=%d instrumental=%d notfound=%d cached=%d untagged=%d errors=%d",
 		r.Tracks, r.Present, r.Embedded, r.Synced, r.Plain, r.Instrumental, r.NotFound, r.Cached, r.Untagged, r.Errors)
@@ -230,15 +235,16 @@ func (f *Fetcher) lookup(ctx context.Context, it *library.Item) (*record, error)
 		if err == nil {
 			return &rec, nil
 		}
-		if !httpx.IsStatus(err, 404) {
+		if !httpx.IsRejected(err) {
 			return nil, err
 		}
+		slog.Debug("lyrics get rejected", "track", label(it), "err", err)
 	}
 
 	q := url.Values{"track_name": {it.Title()}, "artist_name": {it.Artist()}}
 	var recs []record
 	if err := f.http.JSON(ctx, "lrclib", BaseURL+"/search?"+q.Encode(), &recs); err != nil {
-		if httpx.IsStatus(err, 404) {
+		if httpx.IsRejected(err) {
 			return nil, nil
 		}
 		return nil, err

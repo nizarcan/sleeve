@@ -42,6 +42,9 @@ type Result struct {
 	Albums, Present, Embedded, Mixed, Untagged, Cached, Found, NotFound, Errors int
 }
 
+// Attempted counts albums that needed a lookup.
+func (r Result) Attempted() int { return r.Found + r.NotFound + r.Errors }
+
 func (r Result) String() string {
 	return fmt.Sprintf("albums=%d present=%d embedded=%d found=%d notfound=%d cached=%d mixed=%d untagged=%d errors=%d",
 		r.Albums, r.Present, r.Embedded, r.Found, r.NotFound, r.Cached, r.Mixed, r.Untagged, r.Errors)

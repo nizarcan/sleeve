@@ -182,7 +182,10 @@ func cmdRun(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	if r, err := doArt(ctx, a, albums, art.Options{DryRun: *dry}); err != nil || r.Errors > 0 {
+	if r, err := doArt(ctx, a, albums, art.Options{DryRun: *dry}); err != nil {
+		slog.Error("art", "err", err)
+		failed = append(failed, "art")
+	} else if systemic(r.Errors, r.Attempted()) {
 		failed = append(failed, "art")
 	}
 	if ctx.Err() != nil {
@@ -192,7 +195,7 @@ func cmdRun(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	if r := doLyrics(ctx, a, items, lyrics.Options{DryRun: *dry}); r.Errors > 0 {
+	if r := doLyrics(ctx, a, items, lyrics.Options{DryRun: *dry}); systemic(r.Errors, r.Attempted()) {
 		failed = append(failed, "lyrics")
 	}
 	slog.Info("http", "requests", a.http.Counts())
@@ -203,6 +206,12 @@ func cmdRun(ctx context.Context, a *app, args []string) error {
 		return fmt.Errorf("failed steps: %s", strings.Join(failed, ", "))
 	}
 	return nil
+}
+
+// systemic reports errors that point at an outage rather than a few bad
+// items; isolated failures are retried on the next run and do not fail it.
+func systemic(errors, attempted int) bool {
+	return errors >= 5 && errors*10 >= attempted
 }
 
 func doScan(ctx context.Context, a *app, opt scan.Options) error {
