@@ -39,3 +39,23 @@ func TestIsSynced(t *testing.T) {
 		t.Error("IsSynced")
 	}
 }
+
+func TestAlbumArtistAndCompilations(t *testing.T) {
+	comp := []*Item{
+		{Path: "Comp/01.flac", Tags: map[string][]string{"ARTIST": {"Artist 1"}, "ALBUM": {"Hits"}, "COMPILATION": {"1"}}},
+		{Path: "Comp/02.flac", Tags: map[string][]string{"ARTIST": {"Artist 2"}, "ALBUM": {"Hits"}, "COMPILATION": {"1"}}},
+	}
+	albums := Group(comp, nil)
+	if len(albums) != 1 || albums[0].Mixed || albums[0].AlbumArtist != "Various Artists" {
+		t.Fatalf("compilation grouped wrong: %+v", albums)
+	}
+
+	feat := &Item{Tags: map[string][]string{"ALBUMARTIST": {"Swedish House Mafia feat. John Martin"}}}
+	if got := feat.AlbumArtist(); got != "Swedish House Mafia" {
+		t.Errorf("AlbumArtist(feat) = %q", got)
+	}
+	multi := &Item{Tags: map[string][]string{"ALBUMARTISTS": {"First Artist", "Second Artist"}}}
+	if got := multi.AlbumArtist(); got != "First Artist" {
+		t.Errorf("AlbumArtist(multi) = %q", got)
+	}
+}

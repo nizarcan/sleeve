@@ -43,11 +43,30 @@ func (it *Item) Title() string  { return it.Tag("TITLE") }
 func (it *Item) Artist() string { return it.Tag("ARTIST") }
 func (it *Item) Album() string  { return it.Tag("ALBUM") }
 
+// AlbumArtist picks the primary album artist like Navidrome: the first
+// ALBUMARTISTS entry, else ALBUMARTIST (split on " feat. ", " / ", ...),
+// "Various Artists" for compilations, else the first ARTISTS/ARTIST.
 func (it *Item) AlbumArtist() string {
-	if a := it.Tag("ALBUMARTIST"); a != "" {
+	pick := func(multi, single string) string {
+		for _, v := range it.Tags[multi] {
+			if v = strings.TrimSpace(v); v != "" {
+				return v
+			}
+		}
+		for _, v := range it.Tags[single] {
+			if v = FirstArtist(v); v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	if a := pick("ALBUMARTISTS", "ALBUMARTIST"); a != "" {
 		return a
 	}
-	return it.Artist()
+	if c := it.Tag("COMPILATION"); c == "1" || strings.EqualFold(c, "true") {
+		return "Various Artists"
+	}
+	return pick("ARTISTS", "ARTIST")
 }
 
 func (it *Item) Track() (int, int) {
@@ -72,9 +91,11 @@ func (it *Item) Disc() (int, int) {
 	return n, t
 }
 
+var yearTagKeys = []string{"DATE", "RECORDINGDATE", "YEAR", "RELEASEDATE", "ORIGINALDATE", "ORIGINALYEAR"}
+
 // Year follows Navidrome: recording date, then release date, then original date.
 func (it *Item) Year() int {
-	for _, k := range []string{"DATE", "RECORDINGDATE", "YEAR", "RELEASEDATE", "ORIGINALDATE", "ORIGINALYEAR"} {
+	for _, k := range yearTagKeys {
 		if y := text.Year(it.Tag(k)); y > 0 {
 			return y
 		}

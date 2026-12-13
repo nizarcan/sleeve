@@ -79,10 +79,16 @@ func (w *Writer) flush() error {
 	}
 	for _, fn := range w.pending {
 		if err := fn(tx); err != nil {
-			tx.Rollback()
+			_ = tx.Rollback()
+			clear(w.pending)
+			w.pending = w.pending[:0]
 			return err
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	clear(w.pending)
 	w.pending = w.pending[:0]
-	return tx.Commit()
+	return nil
 }
