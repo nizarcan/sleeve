@@ -4,6 +4,7 @@
 package split
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
@@ -18,8 +19,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/nizarcan/sleeve/internal/art"
+	"github.com/nizarcan/sleeve/internal/config"
 	"github.com/nizarcan/sleeve/internal/fsutil"
 	"github.com/nizarcan/sleeve/internal/tidy"
 )
@@ -36,6 +39,12 @@ type Options struct {
 	Cover     string         // image inside Dir; empty picks the best cover-like one
 	Originals string         // source audio and cue move here, outside the library
 	DryRun    bool
+
+	// Optional art settings; zero values use sensible defaults.
+	ArtMaxWidth int
+	ArtMinWidth int
+	ArtQuality  int
+	ArtFilename string
 }
 
 type Result struct {
@@ -46,18 +55,44 @@ type Result struct {
 
 var sourceExt = map[string]bool{".flac": true, ".wav": true, ".ape": true, ".wv": true, ".tta": true, ".aiff": true, ".aif": true}
 
+func isInside(root, target string) (string, bool) {
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(target))
+	if err != nil {
+		return "", false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return rel, true
+}
+
 func Run(ctx context.Context, o Options) (*Result, error) {
 	dir := o.Dir
 	if !filepath.IsAbs(dir) {
 		dir = filepath.Join(o.Root, dir)
 	}
-	rel, err := filepath.Rel(o.Root, dir)
-	if err != nil || strings.HasPrefix(rel, "..") {
+	rel, ok := isInside(o.Root, dir)
+	if !ok {
 		return nil, fmt.Errorf("%s is not inside the library %s", dir, o.Root)
 	}
 	if !o.DryRun {
 		if o.Originals == "" {
 			return nil, errors.New("set split.originals or --originals: the source rip must leave the library")
+		}
+		origAbs := o.Originals
+		if !filepath.IsAbs(origAbs) {
+			if abs, err := filepath.Abs(origAbs); err == nil {
+				origAbs = abs
+			}
+		}
+		rootAbs := o.Root
+		if !filepath.IsAbs(rootAbs) {
+			if abs, err := filepath.Abs(rootAbs); err == nil {
+				rootAbs = abs
+			}
+		}
+		if _, inside := isInside(rootAbs, origAbs); inside {
+			return nil, fmt.Errorf("originals directory %s must be outside the library %s", o.Originals, o.Root)
 		}
 		for _, bin := range []string{"ffmpeg", "ffprobe"} {
 			if _, err := exec.LookPath(bin); err != nil {
@@ -80,7 +115,7 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 			cues = append(cues, e.Name())
 		case sourceExt[x]:
 			audio = append(audio, e.Name())
-		case x == ".jpg" || x == ".jpeg" || x == ".png" || x == ".webp":
+		case config.IsImageExt(x):
 			images = append(images, e.Name())
 		}
 	}
@@ -152,58 +187,167 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 		if p.rate%75 != 0 {
 			return nil, fmt.Errorf("%s: sample rate %d is not a multiple of 75 (cue frames)", files[f], p.rate)
 		}
+		if p.bits > 24 {
+			return nil, fmt.Errorf("%s: bit depth %d exceeds FLAC maximum (24-bit)", files[f], p.bits)
+		}
 		probes[f] = p
 	}
 
-	var outputs []string
+	// Single-pass streaming split: decode each source file once to s32le PCM,
+	// hash it in-flight for srcMD5, and slice sample-exact byte ranges into
+	// per-track FLAC encoders (compressing in parallel as each slice finishes).
+	srcHash := md5.New()
+	outputs := make([]string, len(cue.Tracks))
+	tracksByFile := map[string][]int{}
 	for i, t := range cue.Tracks {
-		p := probes[t.File]
-		spf := p.rate / 75
-		start := 0
-		if i > 0 && cue.Tracks[i-1].File == t.File {
-			start = t.Frames * spf
-		}
-		trim := fmt.Sprintf("atrim=start_sample=%d", start)
-		if i+1 < len(cue.Tracks) && cue.Tracks[i+1].File == t.File {
-			trim += fmt.Sprintf(":end_sample=%d", cue.Tracks[i+1].Frames*spf)
-		}
-		meta := [][2]string{{"TITLE", titles[i]}, {"ARTIST", first(t.Performer, artist)}, {"ALBUMARTIST", artist},
-			{"ALBUM", album}, {"TRACKNUMBER", strconv.Itoa(t.Num)}, {"TRACKTOTAL", strconv.Itoa(len(cue.Tracks))},
-			{"DISCNUMBER", "1"}, {"DISCTOTAL", "1"}}
-		if year > 0 {
-			meta = append(meta, [2]string{"DATE", strconv.Itoa(year)})
-		}
-		if t.ISRC != "" {
-			meta = append(meta, [2]string{"ISRC", t.ISRC})
-		}
-		if cue.Genre != "" {
-			meta = append(meta, [2]string{"GENRE", cue.Genre})
-		}
-		sampleFmt := "s32"
-		if p.bits <= 16 {
-			sampleFmt = "s16"
-		}
-		out := filepath.Join(tmp, names[i])
-		args := []string{"-v", "error", "-y", "-i", filepath.Join(dir, files[t.File]), "-map", "0:a", "-map_metadata", "-1",
-			"-af", trim + ",asetpts=PTS-STARTPTS", "-c:a", "flac", "-compression_level", "8",
-			"-sample_fmt", sampleFmt, "-bits_per_raw_sample", strconv.Itoa(p.bits)}
-		for _, m := range meta {
-			args = append(args, "-metadata", m[0]+"="+m[1])
-		}
-		if msg, err := exec.CommandContext(ctx, "ffmpeg", append(args, out)...).CombinedOutput(); err != nil {
-			return nil, fmt.Errorf("ffmpeg %s: %v: %s", names[i], err, msg)
-		}
-		outputs = append(outputs, out)
+		tracksByFile[t.File] = append(tracksByFile[t.File], i)
 	}
 
-	var srcPaths []string
+	var (
+		encWG  sync.WaitGroup
+		encMu  sync.Mutex
+		encErr error
+	)
+	recordEncErr := func(err error) {
+		if err == nil {
+			return
+		}
+		encMu.Lock()
+		if encErr == nil {
+			encErr = err
+		}
+		encMu.Unlock()
+	}
+
 	for _, f := range cue.Files {
-		srcPaths = append(srcPaths, filepath.Join(dir, files[f]))
+		p := probes[f]
+		spf := p.rate / 75
+		frameBytes := int64(p.channels) * 4 // pcm_s32le = 4 bytes per channel per sample
+		srcPath := filepath.Join(dir, files[f])
+
+		dec := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-i", srcPath, "-map", "0:a", "-c:a", "pcm_s32le", "-f", "s32le", "-")
+		var decStderr bytes.Buffer
+		dec.Stderr = &decStderr
+		decOut, err := dec.StdoutPipe()
+		if err != nil {
+			return nil, err
+		}
+		if err := dec.Start(); err != nil {
+			return nil, err
+		}
+		tee := io.TeeReader(decOut, srcHash)
+
+		idxs := tracksByFile[f]
+		var streamErr error
+		prevFrame := 0
+		for pos, idx := range idxs {
+			t := cue.Tracks[idx]
+			meta := [][2]string{
+				{"TITLE", titles[idx]},
+				{"ARTIST", first(t.Performer, artist)},
+				{"ALBUMARTIST", artist},
+				{"ALBUM", album},
+				{"TRACKNUMBER", strconv.Itoa(t.Num)},
+				{"TRACKTOTAL", strconv.Itoa(len(cue.Tracks))},
+				{"DISCNUMBER", "1"},
+				{"DISCTOTAL", "1"},
+			}
+			if year > 0 {
+				meta = append(meta, [2]string{"DATE", strconv.Itoa(year)})
+			}
+			if t.ISRC != "" {
+				meta = append(meta, [2]string{"ISRC", t.ISRC})
+			}
+			if cue.Genre != "" {
+				meta = append(meta, [2]string{"GENRE", cue.Genre})
+			}
+			sampleFmt := "s32"
+			if p.bits <= 16 {
+				sampleFmt = "s16"
+			}
+			out := filepath.Join(tmp, names[idx])
+			outputs[idx] = out
+			args := []string{
+				"-v", "error", "-y",
+				"-f", "s32le", "-ar", strconv.Itoa(p.rate), "-ac", strconv.Itoa(p.channels),
+				"-i", "pipe:0",
+				"-map_metadata", "-1",
+				"-c:a", "flac", "-compression_level", "8",
+				"-sample_fmt", sampleFmt, "-bits_per_raw_sample", strconv.Itoa(p.bits),
+			}
+			for _, m := range meta {
+				args = append(args, "-metadata", m[0]+"="+m[1])
+			}
+			args = append(args, out)
+
+			enc := exec.CommandContext(ctx, "ffmpeg", args...)
+			var encStderr bytes.Buffer
+			enc.Stderr = &encStderr
+			encIn, err := enc.StdinPipe()
+			if err != nil {
+				streamErr = err
+				break
+			}
+			if err := enc.Start(); err != nil {
+				streamErr = err
+				break
+			}
+
+			var copyErr error
+			if pos+1 < len(idxs) {
+				nextFrame := cue.Tracks[idxs[pos+1]].Frames
+				if nextFrame < prevFrame {
+					encIn.Close()
+					_ = enc.Wait()
+					streamErr = fmt.Errorf("track %d INDEX 01 precedes previous track", cue.Tracks[idxs[pos+1]].Num)
+					break
+				}
+				nBytes := int64(nextFrame-prevFrame) * int64(spf) * frameBytes
+				prevFrame = nextFrame
+				_, copyErr = io.CopyN(encIn, tee, nBytes)
+			} else {
+				_, copyErr = io.Copy(encIn, tee)
+			}
+			closeErr := encIn.Close()
+
+			name := names[idx]
+			encWG.Add(1)
+			go func() {
+				defer encWG.Done()
+				if err := enc.Wait(); err != nil {
+					recordEncErr(fmt.Errorf("ffmpeg %s: %w: %s", name, err, strings.TrimSpace(encStderr.String())))
+				}
+			}()
+			if copyErr != nil {
+				streamErr = fmt.Errorf("stream %s: %w", name, copyErr)
+				break
+			}
+			if closeErr != nil {
+				streamErr = fmt.Errorf("close %s: %w", name, closeErr)
+				break
+			}
+		}
+		if len(idxs) == 0 {
+			// File listed in cue with no audio tracks: still hash for consistency.
+			_, streamErr = io.Copy(io.Discard, tee)
+		}
+		if streamErr != nil {
+			_, _ = io.Copy(io.Discard, decOut)
+			_ = dec.Wait()
+			encWG.Wait()
+			return nil, streamErr
+		}
+		if err := dec.Wait(); err != nil {
+			encWG.Wait()
+			return nil, fmt.Errorf("decode %s: %w: %s", files[f], err, strings.TrimSpace(decStderr.String()))
+		}
 	}
-	srcMD5, err := pcmMD5(ctx, srcPaths)
-	if err != nil {
-		return nil, err
+	encWG.Wait()
+	if encErr != nil {
+		return nil, encErr
 	}
+
+	srcMD5 := hex.EncodeToString(srcHash.Sum(nil))
 	outMD5, err := pcmMD5(ctx, outputs)
 	if err != nil {
 		return nil, err
@@ -223,9 +367,21 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	res.PCMMD5 = srcMD5
 
 	if cover := pickCover(dir, o.Cover, images); cover != "" {
+		maxW := o.ArtMaxWidth
+		if maxW == 0 {
+			maxW = 1200
+		}
+		quality := o.ArtQuality
+		if quality == 0 {
+			quality = 90
+		}
+		coverName := o.ArtFilename
+		if coverName == "" {
+			coverName = "cover.jpg"
+		}
 		if data, err := os.ReadFile(cover); err == nil {
-			if jpg, _, err := art.Prepare(data, 1200, 0, 90); err == nil {
-				if err := fsutil.WriteNew(filepath.Join(tmp, "cover.jpg"), jpg, 0o644); err != nil {
+			if jpg, _, err := art.Prepare(data, maxW, o.ArtMinWidth, quality); err == nil {
+				if err := fsutil.WriteNew(filepath.Join(tmp, coverName), jpg, 0o644); err != nil {
 					return nil, err
 				}
 			} else {
@@ -249,7 +405,7 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 		return res, fmt.Errorf("tracks delivered to %s, but originals stay in place: %w", destRel, err)
 	}
 	for _, f := range append(sortedValues(files), cueName) {
-		if err := os.Rename(filepath.Join(dir, f), filepath.Join(orig, f)); err != nil {
+		if err := fsutil.MoveFile(filepath.Join(dir, f), filepath.Join(orig, f)); err != nil {
 			return res, fmt.Errorf("tracks delivered to %s, but moving originals failed: %w", destRel, err)
 		}
 	}
@@ -322,11 +478,11 @@ func pickCover(dir, explicit string, images []string) string {
 	return filepath.Join(dir, best)
 }
 
-type probe struct{ rate, bits int }
+type probe struct{ rate, bits, channels int }
 
 func probeFile(ctx context.Context, path string) (probe, error) {
 	out, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
-		"stream=sample_rate,bits_per_raw_sample,bits_per_sample", "-of", "default=nw=1", path).Output()
+		"stream=sample_rate,bits_per_raw_sample,bits_per_sample,channels", "-of", "default=nw=1", path).Output()
 	if err != nil {
 		return probe{}, fmt.Errorf("ffprobe %s: %w", filepath.Base(path), err)
 	}
@@ -340,14 +496,16 @@ func probeFile(ctx context.Context, path string) (probe, error) {
 		switch k {
 		case "sample_rate":
 			p.rate = n
+		case "channels":
+			p.channels = n
 		case "bits_per_raw_sample", "bits_per_sample":
 			if p.bits == 0 {
 				p.bits = n
 			}
 		}
 	}
-	if p.rate == 0 || p.bits == 0 {
-		return p, fmt.Errorf("ffprobe %s: no sample rate/bit depth", filepath.Base(path))
+	if p.rate == 0 || p.bits == 0 || p.channels == 0 {
+		return p, fmt.Errorf("ffprobe %s: missing sample rate/bit depth/channels (%+v)", filepath.Base(path), p)
 	}
 	return p, nil
 }
@@ -356,6 +514,8 @@ func pcmMD5(ctx context.Context, paths []string) (string, error) {
 	h := md5.New()
 	for _, p := range paths {
 		cmd := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-i", p, "-map", "0:a", "-c:a", "pcm_s32le", "-f", "s32le", "-")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			return "", err
@@ -363,11 +523,13 @@ func pcmMD5(ctx context.Context, paths []string) (string, error) {
 		if err := cmd.Start(); err != nil {
 			return "", err
 		}
-		if _, err := io.Copy(h, stdout); err != nil {
-			return "", err
+		_, copyErr := io.Copy(h, stdout)
+		waitErr := cmd.Wait()
+		if copyErr != nil {
+			return "", fmt.Errorf("decode %s: %w", filepath.Base(p), copyErr)
 		}
-		if err := cmd.Wait(); err != nil {
-			return "", fmt.Errorf("decode %s: %w", filepath.Base(p), err)
+		if waitErr != nil {
+			return "", fmt.Errorf("decode %s: %w: %s", filepath.Base(p), waitErr, strings.TrimSpace(stderr.String()))
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

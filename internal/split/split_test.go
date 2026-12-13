@@ -36,6 +36,13 @@ func TestParseCue(t *testing.T) {
 	if err != nil || c.Performer != "Кино" || c.Title != "Группа крови" {
 		t.Errorf("cp1251: %v %+v", err, c)
 	}
+
+	// Non-leading year in REM DATE and duplicate FILE entries.
+	varDate := "REM DATE \"May 2019\"\nPERFORMER \"P\"\nTITLE \"T\"\nFILE \"a.flac\" WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00\nFILE \"a.flac\" WAVE\nTRACK 02 AUDIO\nINDEX 01 00:01:00\n"
+	c, err = ParseCue([]byte(varDate), "")
+	if err != nil || c.Year != 2019 || len(c.Files) != 1 {
+		t.Errorf("varDate/dupFiles: err=%v year=%d files=%v", err, c.Year, c.Files)
+	}
 }
 
 func run(t *testing.T, name string, args ...string) {
@@ -95,5 +102,8 @@ func TestSplit(t *testing.T) {
 	}
 	if _, err := Run(context.Background(), Options{Root: root, Dir: "Tester/Tones (2024)", Originals: opt.Originals}); err == nil {
 		t.Error("split of a folder without a cue succeeded")
+	}
+	if _, err := Run(context.Background(), Options{Root: root, Dir: "Tester/Tones (2024)", Originals: filepath.Join(root, "originals")}); err == nil {
+		t.Error("originals inside library was accepted")
 	}
 }

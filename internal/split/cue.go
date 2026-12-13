@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"golang.org/x/text/encoding/htmlindex"
+
+	"github.com/nizarcan/sleeve/internal/text"
 )
 
 type Cue struct {
@@ -33,7 +36,7 @@ var indexRe = regexp.MustCompile(`^(\d+):(\d+):(\d+)$`)
 // WHATWG label such as "windows-1251").
 func ParseCue(data []byte, encoding string) (*Cue, error) {
 	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
-	text := string(data)
+	content := string(data)
 	if encoding != "" && !strings.EqualFold(encoding, "utf-8") && !strings.EqualFold(encoding, "utf8") {
 		enc, err := htmlindex.Get(encoding)
 		if err != nil {
@@ -43,7 +46,7 @@ func ParseCue(data []byte, encoding string) (*Cue, error) {
 		if err != nil {
 			return nil, err
 		}
-		text = string(out)
+		content = string(out)
 	} else if !utf8.Valid(data) {
 		return nil, fmt.Errorf("cue sheet is not UTF-8; pass --encoding (e.g. windows-1251, windows-1252, shift_jis)")
 	}
@@ -51,13 +54,15 @@ func ParseCue(data []byte, encoding string) (*Cue, error) {
 	c := &Cue{}
 	var file string
 	var cur *Track
-	for _, line := range strings.Split(text, "\n") {
+	for _, line := range strings.Split(content, "\n") {
 		cmd, rest := field(strings.TrimSpace(line))
 		switch strings.ToUpper(cmd) {
 		case "FILE":
 			name, _ := value(rest)
 			file = name
-			c.Files = append(c.Files, name)
+			if !slices.Contains(c.Files, name) {
+				c.Files = append(c.Files, name)
+			}
 		case "TRACK":
 			num, kind := field(rest)
 			if strings.ToUpper(strings.TrimSpace(kind)) != "AUDIO" {
@@ -105,7 +110,7 @@ func ParseCue(data []byte, encoding string) (*Cue, error) {
 			case "GENRE":
 				c.Genre = v
 			case "DATE":
-				c.Year, _ = strconv.Atoi(strings.TrimSpace(v)[:min(4, len(strings.TrimSpace(v)))])
+				c.Year = text.Year(v)
 			}
 		}
 	}
