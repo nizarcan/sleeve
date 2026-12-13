@@ -28,7 +28,7 @@ func exists(p string) bool {
 }
 
 func TestWatch(t *testing.T) {
-	fakeServices(t)
+	srv := fakeServices(t)
 	root := t.TempDir()
 	album := func(dir, name string) {
 		testlib.Track(t, root, dir+"/01. song.flac", map[string]string{"ARTIST": "Artist", "ALBUM": name, "DATE": "2020", "TITLE": "Song", "TRACKNUMBER": "1"})
@@ -39,6 +39,7 @@ func TestWatch(t *testing.T) {
 	album("Inbox/Artist - Two", "Two") // still being copied
 
 	a := newApp(t, root)
+	attachServices(a, srv)
 	a.cfg.Tidy.Settle = time.Minute
 	hookOut := filepath.Join(t.TempDir(), "hook.json")
 	a.cfg.Tidy.Hook = "cat > '" + hookOut + "'"

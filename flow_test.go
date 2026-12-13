@@ -88,8 +88,6 @@ func fakeServices(t *testing.T) *httptest.Server {
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	art.MusicBrainzURL = srv.URL + "/mb"
-	art.DeezerURL = srv.URL + "/deezer"
 	lyrics.BaseURL = srv.URL + "/lrclib"
 	return srv
 }
@@ -112,6 +110,16 @@ func newApp(t *testing.T, root string) *app {
 	return &app{cfg: cfg, db: db, disc: regexp.MustCompile(cfg.Scan.DiscFolder), http: httpx.New(cfg.HTTP, "test")}
 }
 
+func attachServices(a *app, srv *httptest.Server) {
+	a.artEndpoints = art.Endpoints{
+		CAA:         srv.URL + "/caa",
+		MusicBrainz: srv.URL + "/mb",
+		Deezer:      srv.URL + "/deezer",
+		ITunes:      srv.URL + "/itunes",
+		Fanart:      srv.URL + "/fanart",
+		LastFM:      srv.URL + "/lastfm",
+	}
+}
 func read(t *testing.T, p string) string {
 	t.Helper()
 	b, err := os.ReadFile(p)
@@ -122,7 +130,7 @@ func read(t *testing.T, p string) string {
 }
 
 func TestFlow(t *testing.T) {
-	fakeServices(t)
+	srv := fakeServices(t)
 	root := t.TempDir()
 	tr := func(rel string, tags map[string]string) string { return testlib.Track(t, root, rel, tags) }
 	a1 := tr("Artist A/Album One (2020)/01 Synced.flac", map[string]string{"ARTIST": "Artist A", "ALBUM": "Album One", "TITLE": "Synced", "TRACKNUMBER": "1/3", "DATE": "2020"})
@@ -144,6 +152,7 @@ func TestFlow(t *testing.T) {
 	os.WriteFile(filepath.Join(root, ".hidden/h.mp3"), []byte("x"), 0o644)
 
 	a := newApp(t, root)
+	attachServices(a, srv)
 	ctx := context.Background()
 	if err := cmdRun(ctx, a, nil); err != nil {
 		t.Fatal(err)

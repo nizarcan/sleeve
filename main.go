@@ -53,11 +53,12 @@ query: word, field:value, field:=exact, field::regex, field:1..9, ^negated
 `
 
 type app struct {
-	ours map[string]time.Time // folder mtimes after our own changes
-	cfg  *config.Config
-	db   *library.DB
-	disc *regexp.Regexp
-	http *httpx.Client
+	ours         map[string]time.Time // folder mtimes after our own changes
+	cfg          *config.Config
+	db           *library.DB
+	disc         *regexp.Regexp
+	http         *httpx.Client
+	artEndpoints art.Endpoints
 }
 
 func main() {
@@ -255,6 +256,9 @@ func doArt(ctx context.Context, a *app, albums []*library.Album, opt art.Options
 	f, err := art.New(a.cfg, a.http, a.db)
 	if err != nil {
 		return art.Result{}, err
+	}
+	if a.artEndpoints != (art.Endpoints{}) {
+		f.Endpoints = a.artEndpoints
 	}
 	start := time.Now()
 	res := f.Run(ctx, albums, opt, a.cfg.Workers)

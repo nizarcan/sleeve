@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"github.com/nizarcan/sleeve/internal/httpx"
 	"github.com/nizarcan/sleeve/internal/library"
 	"github.com/nizarcan/sleeve/internal/progress"
+	"github.com/nizarcan/sleeve/internal/worker"
 )
 
 const (
@@ -29,6 +31,7 @@ const (
 	StatusFound    = "found"
 	StatusNotFound = "notfound"
 	StatusError    = "error"
+	StatusCached   = "cached"
 )
 
 type Options struct {
@@ -51,12 +54,14 @@ func (r Result) String() string {
 }
 
 type Fetcher struct {
-	cfg   config.Art
-	root  string
-	http  *httpx.Client
-	db    *library.DB
-	local *regexp.Regexp
-	names map[string]bool
+	cfg       config.Art
+	root      string
+	http      *httpx.Client
+	db        *library.DB
+	local     *regexp.Regexp
+	names     map[string]bool
+	Endpoints Endpoints
+	Logger    *slog.Logger
 }
 
 func New(cfg *config.Config, h *httpx.Client, db *library.DB) (*Fetcher, error) {
@@ -73,8 +78,26 @@ func New(cfg *config.Config, h *httpx.Client, db *library.DB) (*Fetcher, error) 
 	for _, n := range cfg.Art.Names {
 		names[strings.ToLower(n)] = true
 	}
-	names[strings.ToLower(strings.TrimSuffix(cfg.Art.Filename, filepath.Ext(cfg.Art.Filename)))] = true
-	return &Fetcher{cfg: cfg.Art, root: cfg.Directory, http: h, db: db, local: local, names: names}, nil
+	names[cfg.Art.CoverStem()] = true
+	return &Fetcher{
+		cfg:       cfg.Art,
+		root:      cfg.Directory,
+		http:      h,
+		db:        db,
+		local:     local,
+		names:     names,
+		Endpoints: DefaultEndpoints(),
+		Logger:    slog.Default(),
+	}, nil
+}
+
+func (f *Fetcher) endpoints() Endpoints { return f.Endpoints.withDefaults() }
+
+func (f *Fetcher) log() *slog.Logger {
+	if f.Logger != nil {
+		return f.Logger
+	}
+	return slog.Default()
 }
 
 // HasSidecar reports whether dir already holds an image a player will use.
@@ -83,9 +106,13 @@ func (f *Fetcher) HasSidecar(dir string) bool {
 	if err != nil {
 		return false
 	}
+	return f.hasSidecarIn(entries)
+}
+
+func (f *Fetcher) hasSidecarIn(entries []fs.DirEntry) bool {
 	for _, e := range entries {
 		ext := filepath.Ext(e.Name())
-		if !e.IsDir() && imageExt[strings.ToLower(ext)] && f.names[strings.ToLower(strings.TrimSuffix(e.Name(), ext))] {
+		if !e.IsDir() && config.IsImageExt(ext) && f.names[strings.ToLower(strings.TrimSuffix(e.Name(), ext))] {
 			return true
 		}
 	}
@@ -96,59 +123,42 @@ func (f *Fetcher) Run(ctx context.Context, albums []*library.Album, opt Options,
 	var (
 		mu  sync.Mutex
 		res Result
-		wg  sync.WaitGroup
 	)
 	w := f.db.Writer()
-	prog := progress.Start("art", len(albums), func() string {
+	prog := progress.StartWith("art", len(albums), func() string {
 		mu.Lock()
 		defer mu.Unlock()
 		return res.String()
-	})
+	}, progress.Options{Logger: f.log()})
 	defer prog.Stop()
-	jobs := make(chan *library.Album)
-	for range max(workers, 1) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for a := range jobs {
-				status := f.album(ctx, w, a, opt)
-				mu.Lock()
-				res.Albums++
-				switch status {
-				case StatusPresent:
-					res.Present++
-				case StatusEmbedded:
-					res.Embedded++
-				case StatusMixed:
-					res.Mixed++
-				case StatusUntagged:
-					res.Untagged++
-				case StatusFound:
-					res.Found++
-				case StatusNotFound:
-					res.NotFound++
-				case "cached":
-					res.Cached++
-				default:
-					res.Errors++
-				}
-				mu.Unlock()
-				prog.Add()
-			}
-		}()
-	}
-feed:
-	for _, a := range albums {
-		select {
-		case jobs <- a:
-		case <-ctx.Done():
-			break feed
+
+	worker.ForEach(ctx, workers, albums, func(a *library.Album) {
+		status := f.album(ctx, w, a, opt)
+		mu.Lock()
+		res.Albums++
+		switch status {
+		case StatusPresent:
+			res.Present++
+		case StatusEmbedded:
+			res.Embedded++
+		case StatusMixed:
+			res.Mixed++
+		case StatusUntagged:
+			res.Untagged++
+		case StatusFound:
+			res.Found++
+		case StatusNotFound:
+			res.NotFound++
+		case StatusCached:
+			res.Cached++
+		default:
+			res.Errors++
 		}
-	}
-	close(jobs)
-	wg.Wait()
+		mu.Unlock()
+		prog.Add()
+	})
 	if err := w.Flush(); err != nil {
-		slog.Error("art state", "err", err)
+		f.log().Error("art state", "err", err)
 		res.Errors++
 	}
 	return res
@@ -156,138 +166,175 @@ feed:
 
 func (f *Fetcher) album(ctx context.Context, w *library.Writer, a *library.Album, opt Options) string {
 	dir := filepath.Join(f.root, filepath.FromSlash(a.Dir))
+	prev := a.State
+	next := prev
 	if opt.URL != "" {
-		a.State.ArtURL = opt.URL
+		next.ArtURL = opt.URL
 	}
-	status := f.resolve(ctx, a, dir, opt)
-	if status == "cached" || opt.DryRun {
+	status, source := f.resolve(ctx, a, dir, next, opt)
+	if status == StatusCached || opt.DryRun {
 		return status
 	}
-	prev := a.State
 	if status == StatusPresent && prev.ArtStatus == StatusFound {
 		// Keep which source supplied the cover we wrote.
 		return status
 	}
-	a.State.ArtStatus = status
-	if status == StatusFound || status == StatusNotFound {
-		a.State.ArtChecked = time.Now().Unix()
+	if status == StatusPresent && opt.URL != "" {
+		// Don't persist an unused manual URL when a sidecar already exists.
+		next.ArtURL = prev.ArtURL
 	}
-	if a.State != prev {
-		if err := w.SetAlbumState(a.Dir, a.Key, a.State); err != nil {
-			slog.Error("art state", "album", a.Dir, "err", err)
+	next.ArtStatus = status
+	if source != "" {
+		next.ArtSource = source
+	}
+	if status == StatusFound || status == StatusNotFound {
+		next.ArtChecked = time.Now().Unix()
+	}
+	if next != prev {
+		if err := w.SetAlbumState(a.Dir, a.Key, next); err != nil {
+			f.log().Error("art state", "album", a.Dir, "err", err)
 		}
 	}
 	return status
 }
 
-func (f *Fetcher) resolve(ctx context.Context, a *library.Album, dir string, opt Options) string {
-	if f.HasSidecar(dir) {
-		return StatusPresent
+func (f *Fetcher) resolve(ctx context.Context, a *library.Album, dir string, state library.AlbumState, opt Options) (status, source string) {
+	entries, _ := os.ReadDir(dir)
+	if f.hasSidecarIn(entries) {
+		return StatusPresent, ""
 	}
-	if f.cfg.SkipEmbedded && a.HasEmbeddedArt() {
-		return StatusEmbedded
+	if opt.URL == "" && f.cfg.SkipEmbedded && a.HasEmbeddedArt() {
+		return StatusEmbedded, ""
 	}
 	if a.Mixed {
-		slog.Debug("art skip: folder holds several albums", "dir", a.Dir)
-		return StatusMixed
+		f.log().Debug("art skip: folder holds several albums", "dir", a.Dir)
+		return StatusMixed, ""
 	}
-	if a.State.ArtURL == "" && !opt.Recheck && a.State.ArtStatus == StatusNotFound &&
-		time.Since(time.Unix(a.State.ArtChecked, 0)) < time.Duration(f.cfg.RecheckDays)*24*time.Hour {
-		return "cached"
+	if state.ArtURL == "" && !opt.Recheck && state.ArtStatus == StatusNotFound &&
+		time.Since(time.Unix(state.ArtChecked, 0)) < time.Duration(f.cfg.RecheckDays)*24*time.Hour {
+		return StatusCached, ""
 	}
 
-	var cands []candidate
-	if a.State.ArtURL != "" {
-		cands = append(cands, candidate{source: "url", provider: "url", url: a.State.ArtURL})
-	}
-	failed := false
 	tried := map[string]bool{}
-	for i := 0; ; i++ {
+	failed := false
+	tryAll := func(cands []candidate) (string, string, bool) {
 		for _, c := range cands {
-			key := c.url + c.path
+			key := c.url + "\x00" + c.path
 			if tried[key] {
 				continue
 			}
 			tried[key] = true
-			ok, err := f.try(ctx, a, dir, c, opt)
+			st, err := f.try(ctx, a, dir, c, opt)
 			if err != nil {
 				if ctx.Err() != nil {
-					return StatusError
+					return StatusError, "", true
 				}
-				slog.Debug("art candidate", "album", a.Dir, "source", c.source, "err", err)
+				if isTransientCandidateErr(c, err) {
+					failed = true
+					f.log().Warn("art download", "album", a.Dir, "source", c.source, "err", err)
+				} else {
+					f.log().Debug("art candidate", "album", a.Dir, "source", c.source, "err", err)
+				}
+				continue
 			}
-			if ok {
-				a.State.ArtSource = c.source
-				return StatusFound
+			if st == StatusFound {
+				return StatusFound, c.source, true
+			}
+			if st == StatusPresent {
+				return StatusPresent, "", true
 			}
 		}
-		if i >= len(f.cfg.Sources) {
-			break
+		return "", "", false
+	}
+
+	if state.ArtURL != "" {
+		if st, src, done := tryAll([]candidate{{source: "url", provider: "url", url: state.ArtURL}}); done {
+			return st, src
 		}
-		name := f.cfg.Sources[i]
+	}
+	for _, name := range f.cfg.Sources {
 		if a.Name == "" && name != "filesystem" && name != "coverartarchive" {
 			continue
 		}
-		var err error
-		cands, err = sources[name](ctx, f, a, dir)
+		cands, err := sources[name](ctx, f, a, dir, entries)
 		if err != nil {
 			if ctx.Err() != nil {
-				return StatusError
+				return StatusError, ""
 			}
 			failed = true
-			slog.Warn("art source", "source", name, "album", a.Dir, "err", err)
+			f.log().Warn("art source", "source", name, "album", a.Dir, "err", err)
+			continue
+		}
+		if st, src, done := tryAll(cands); done {
+			return st, src
 		}
 	}
 	if a.Name == "" && len(tried) == 0 {
-		return StatusUntagged
+		return StatusUntagged, ""
 	}
 	if failed {
-		// A provider error is not evidence that no art exists; retry next run.
-		return StatusError
+		// A provider or download outage is not evidence that no art exists; retry next run.
+		return StatusError, ""
 	}
-	slog.Info("art not found", "album", label(a))
-	return StatusNotFound
+	f.log().Info("art not found", "album", label(a))
+	return StatusNotFound, ""
 }
 
-func (f *Fetcher) try(ctx context.Context, a *library.Album, dir string, c candidate, opt Options) (bool, error) {
+// isTransientCandidateErr reports whether a candidate fetch error indicates a
+// provider/network/filesystem failure rather than a missing or unsuitable image.
+func isTransientCandidateErr(c candidate, err error) bool {
+	if errors.Is(err, ErrInvalidImage) {
+		return false
+	}
+	if c.path != "" {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	// Remote 404/410 means no image at that URL; 5xx/429/network/circuit errors are outages.
+	if httpx.IsStatus(err, http.StatusNotFound) || httpx.IsStatus(err, http.StatusGone) {
+		return false
+	}
+	return true
+}
+
+func (f *Fetcher) try(ctx context.Context, a *library.Album, dir string, c candidate, opt Options) (string, error) {
 	var data []byte
 	if c.path != "" {
 		fh, err := os.Open(c.path)
 		if err != nil {
-			return false, err
+			return "", err
 		}
 		data, err = io.ReadAll(io.LimitReader(fh, 32<<20))
 		fh.Close()
 		if err != nil {
-			return false, err
+			return "", err
 		}
 	} else {
 		resp, err := f.http.Get(ctx, c.provider, c.url)
 		if err != nil {
-			return false, err
+			return "", err
 		}
 		if resp.Status != http.StatusOK {
-			return false, &httpx.StatusError{URL: c.url, Status: resp.Status}
+			return "", &httpx.StatusError{URL: c.url, Status: resp.Status}
 		}
 		data = resp.Body
 	}
 	out, width, err := Prepare(data, f.cfg.MaxWidth, f.cfg.MinWidth, f.cfg.Quality)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	from := c.url + c.path
 	if opt.DryRun {
-		slog.Info("art would write", "album", label(a), "source", c.source, "from", from, "width", width)
-		return true, nil
+		f.log().Info("art would write", "album", label(a), "source", c.source, "from", from, "width", width)
+		return StatusFound, nil
 	}
 	if err := fsutil.WriteNew(filepath.Join(dir, f.cfg.Filename), out, 0o644); err != nil {
 		if errors.Is(err, fsutil.ErrExists) {
-			return true, nil
+			return StatusPresent, nil
 		}
-		return false, err
+		return "", err
 	}
-	slog.Info("art found", "album", label(a), "source", c.source, "from", from, "width", width)
-	return true, nil
+	f.log().Info("art found", "album", label(a), "source", c.source, "from", from, "width", width)
+	return StatusFound, nil
 }
 
 func label(a *library.Album) string {

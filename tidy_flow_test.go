@@ -52,7 +52,7 @@ func (f *fakeNavidrome) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestTidyFlow(t *testing.T) {
-	fakeServices(t)
+	fakeSrv := fakeServices(t)
 	root := t.TempDir()
 	src := testlib.Track(t, root, "Downloads/Artist - Record [FLAC]/01. one.flac",
 		map[string]string{"ARTIST": "Artist", "ALBUM": "Record", "TITLE": "One", "TRACKNUMBER": "1", "DATE": "2021"})
@@ -65,6 +65,7 @@ func TestTidyFlow(t *testing.T) {
 	defer srv.Close()
 
 	a := newApp(t, root)
+	attachServices(a, fakeSrv)
 	a.cfg.Navidrome.URL, a.cfg.Navidrome.User, a.cfg.Navidrome.Password = srv.URL, "admin", "pw"
 	ctx := context.Background()
 	if err := cmdRun(ctx, a, nil); err != nil {
