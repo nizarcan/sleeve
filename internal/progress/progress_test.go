@@ -9,13 +9,14 @@ import (
 )
 
 func TestProgress(t *testing.T) {
+	t.Parallel()
 	var buf bytes.Buffer
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
-	defer slog.SetDefault(prev)
-	Interval = 20 * time.Millisecond
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
 
-	c := Start("lyrics", 4, func() string { return "synced=1" })
+	c := StartWith("lyrics", 4, func() string { return "synced=1" }, Options{
+		Interval: 20 * time.Millisecond,
+		Logger:   logger,
+	})
 	c.Add()
 	time.Sleep(50 * time.Millisecond)
 	c.Stop()

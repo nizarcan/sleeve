@@ -7,8 +7,14 @@ import (
 	"time"
 )
 
-// Interval between progress lines; a run shorter than this logs nothing.
+// Interval is the default interval between progress lines; a run shorter than
+// this logs nothing.
 var Interval = 30 * time.Second
+
+type Options struct {
+	Interval time.Duration
+	Logger   *slog.Logger
+}
 
 type Counter struct {
 	name    string
@@ -16,6 +22,7 @@ type Counter struct {
 	start   time.Time
 	done    atomic.Int64
 	summary func() string
+	logger  *slog.Logger
 	stop    chan struct{}
 	wg      sync.WaitGroup
 }
@@ -23,11 +30,31 @@ type Counter struct {
 // Start logs "<name> progress" every Interval until Stop. summary, if set,
 // adds the step's running counts.
 func Start(name string, total int, summary func() string) *Counter {
-	c := &Counter{name: name, total: total, start: time.Now(), summary: summary, stop: make(chan struct{})}
+	return StartWith(name, total, summary, Options{})
+}
+
+// StartWith is like Start with explicit interval and logger overrides.
+func StartWith(name string, total int, summary func() string, opt Options) *Counter {
+	interval := opt.Interval
+	if interval <= 0 {
+		interval = Interval
+	}
+	logger := opt.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	c := &Counter{
+		name:    name,
+		total:   total,
+		start:   time.Now(),
+		summary: summary,
+		logger:  logger,
+		stop:    make(chan struct{}),
+	}
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		t := time.NewTicker(Interval)
+		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
 			select {
@@ -61,5 +88,5 @@ func (c *Counter) log() {
 	if c.summary != nil {
 		attrs = append(attrs, "counts", c.summary())
 	}
-	slog.Info(c.name+" progress", attrs...)
+	c.logger.Info(c.name+" progress", attrs...)
 }
