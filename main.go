@@ -59,6 +59,7 @@ type app struct {
 	disc         *regexp.Regexp
 	http         *httpx.Client
 	artEndpoints art.Endpoints
+	lyricsURL    string
 }
 
 func main() {
@@ -295,8 +296,12 @@ func cmdArt(ctx context.Context, a *app, args []string) error {
 }
 
 func doLyrics(ctx context.Context, a *app, items []*library.Item, opt lyrics.Options) lyrics.Result {
+	f := lyrics.New(a.cfg, a.http, a.db)
+	if a.lyricsURL != "" {
+		f.BaseURL = a.lyricsURL
+	}
 	start := time.Now()
-	res := lyrics.New(a.cfg, a.http, a.db).Run(ctx, items, opt, a.cfg.Workers)
+	res := f.Run(ctx, items, opt, a.cfg.Workers)
 	slog.Info("lyrics", "result", res.String(), "took", time.Since(start).Round(time.Millisecond))
 	return res
 }

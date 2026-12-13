@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"github.com/nizarcan/sleeve/internal/library"
 	"github.com/nizarcan/sleeve/internal/progress"
 	"github.com/nizarcan/sleeve/internal/text"
+	"github.com/nizarcan/sleeve/internal/worker"
 )
 
 const (
@@ -31,10 +33,10 @@ const (
 	StatusNotFound     = "notfound"
 	StatusUntagged     = "untagged"
 	StatusError        = "error"
-	statusCached       = "cached"
-)
+	StatusCached       = "cached"
 
-var BaseURL = "https://lrclib.net/api"
+	DefaultBaseURL = "https://lrclib.net/api"
+)
 
 type Options struct {
 	DryRun  bool
@@ -56,84 +58,87 @@ func (r Result) String() string {
 }
 
 type Fetcher struct {
-	cfg  config.Lyrics
-	root string
-	http *httpx.Client
-	db   *library.DB
+	cfg     config.Lyrics
+	root    string
+	http    *httpx.Client
+	db      *library.DB
+	BaseURL string
+	Logger  *slog.Logger
 }
 
 func New(cfg *config.Config, h *httpx.Client, db *library.DB) *Fetcher {
-	return &Fetcher{cfg: cfg.Lyrics, root: cfg.Directory, http: h, db: db}
+	return &Fetcher{
+		cfg:     cfg.Lyrics,
+		root:    cfg.Directory,
+		http:    h,
+		db:      db,
+		BaseURL: DefaultBaseURL,
+		Logger:  slog.Default(),
+	}
+}
+
+func (f *Fetcher) baseURL() string {
+	if f.BaseURL != "" {
+		return f.BaseURL
+	}
+	return DefaultBaseURL
+}
+
+func (f *Fetcher) log() *slog.Logger {
+	if f.Logger != nil {
+		return f.Logger
+	}
+	return slog.Default()
 }
 
 func (f *Fetcher) Run(ctx context.Context, items []*library.Item, opt Options, workers int) Result {
 	var (
 		mu  sync.Mutex
 		res Result
-		wg  sync.WaitGroup
 	)
 	w := f.db.Writer()
-	total := 0
+	readable := make([]*library.Item, 0, len(items))
 	for _, it := range items {
 		if it.Error == "" {
-			total++
+			readable = append(readable, it)
 		}
 	}
-	prog := progress.Start("lyrics", total, func() string {
+	prog := progress.StartWith("lyrics", len(readable), func() string {
 		mu.Lock()
 		defer mu.Unlock()
 		return res.String()
-	})
+	}, progress.Options{Logger: f.log()})
 	defer prog.Stop()
-	jobs := make(chan *library.Item)
-	for range max(workers, 1) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for it := range jobs {
-				status := f.item(ctx, w, it, opt)
-				mu.Lock()
-				res.Tracks++
-				switch status {
-				case StatusPresent:
-					res.Present++
-				case StatusEmbedded:
-					res.Embedded++
-				case StatusSynced:
-					res.Synced++
-				case StatusPlain:
-					res.Plain++
-				case StatusInstrumental:
-					res.Instrumental++
-				case StatusNotFound:
-					res.NotFound++
-				case statusCached:
-					res.Cached++
-				case StatusUntagged:
-					res.Untagged++
-				default:
-					res.Errors++
-				}
-				mu.Unlock()
-				prog.Add()
-			}
-		}()
-	}
-feed:
-	for _, it := range items {
-		if it.Error != "" {
-			continue
+
+	worker.ForEach(ctx, workers, readable, func(it *library.Item) {
+		status := f.item(ctx, w, it, opt)
+		mu.Lock()
+		res.Tracks++
+		switch status {
+		case StatusPresent:
+			res.Present++
+		case StatusEmbedded:
+			res.Embedded++
+		case StatusSynced:
+			res.Synced++
+		case StatusPlain:
+			res.Plain++
+		case StatusInstrumental:
+			res.Instrumental++
+		case StatusNotFound:
+			res.NotFound++
+		case StatusCached:
+			res.Cached++
+		case StatusUntagged:
+			res.Untagged++
+		default:
+			res.Errors++
 		}
-		select {
-		case jobs <- it:
-		case <-ctx.Done():
-			break feed
-		}
-	}
-	close(jobs)
-	wg.Wait()
+		mu.Unlock()
+		prog.Add()
+	})
 	if err := w.Flush(); err != nil {
-		slog.Error("lyrics state", "err", err)
+		f.log().Error("lyrics state", "err", err)
 		res.Errors++
 	}
 	return res
@@ -146,11 +151,11 @@ func LRCPath(root string, it *library.Item) string {
 
 func (f *Fetcher) item(ctx context.Context, w *library.Writer, it *library.Item, opt Options) string {
 	status := f.resolve(ctx, it, opt)
-	if status == statusCached || opt.DryRun || unchanged(it.LyricsStatus, status) {
+	if status == StatusCached || opt.DryRun || unchanged(it.LyricsStatus, status) {
 		return status
 	}
 	if err := w.SetLyrics(it.ID, status, time.Now()); err != nil {
-		slog.Error("lyrics state", "path", it.Path, "err", err)
+		f.log().Error("lyrics state", "path", it.Path, "err", err)
 	}
 	return status
 }
@@ -168,8 +173,13 @@ func unchanged(stored, status string) bool {
 
 func (f *Fetcher) resolve(ctx context.Context, it *library.Item, opt Options) string {
 	lrc := LRCPath(f.root, it)
+	upgradePlain := false
 	if _, err := os.Stat(lrc); err == nil {
-		return StatusPresent
+		if opt.Recheck && it.LyricsStatus == StatusPlain {
+			upgradePlain = true
+		} else {
+			return StatusPresent
+		}
 	}
 	if emb := it.Tag("LYRICS"); emb != "" {
 		if f.cfg.SkipEmbedded == "any" || f.cfg.SkipEmbedded == "synced" && library.IsSynced(emb) {
@@ -179,24 +189,42 @@ func (f *Fetcher) resolve(ctx context.Context, it *library.Item, opt Options) st
 	if !opt.Recheck {
 		switch it.LyricsStatus {
 		case StatusInstrumental:
-			return statusCached
+			return StatusCached
 		case StatusNotFound, StatusUntagged:
 			if time.Since(time.Unix(it.LyricsChecked, 0)) < time.Duration(f.cfg.RecheckDays)*24*time.Hour {
-				return statusCached
+				return StatusCached
 			}
 		}
 	}
 	if it.Title() == "" || it.Artist() == "" || it.Length <= 0 {
+		if upgradePlain {
+			return StatusPresent
+		}
 		return StatusUntagged
 	}
 
 	rec, err := f.lookup(ctx, it)
 	if err != nil {
-		slog.Warn("lyrics", "track", label(it), "err", err)
+		f.log().Warn("lyrics", "track", label(it), "err", err)
 		return StatusError
 	}
+	if upgradePlain {
+		if rec == nil || strings.TrimSpace(rec.Synced) == "" {
+			return StatusPresent
+		}
+		if opt.DryRun {
+			f.log().Info("lyrics would upgrade", "track", label(it), "kind", StatusSynced)
+			return StatusSynced
+		}
+		if err := fsutil.WriteReplace(lrc, []byte(rec.Synced), 0o644); err != nil {
+			f.log().Warn("lyrics write", "path", lrc, "err", err)
+			return StatusError
+		}
+		f.log().Info("lyrics upgraded", "track", label(it), "kind", StatusSynced)
+		return StatusSynced
+	}
 	if rec == nil {
-		slog.Debug("lyrics not found", "track", label(it))
+		f.log().Debug("lyrics not found", "track", label(it))
 		return StatusNotFound
 	}
 	if rec.Instrumental {
@@ -210,14 +238,14 @@ func (f *Fetcher) resolve(ctx context.Context, it *library.Item, opt Options) st
 		body, status = rec.Plain, StatusPlain
 	}
 	if opt.DryRun {
-		slog.Info("lyrics would write", "track", label(it), "kind", status)
+		f.log().Info("lyrics would write", "track", label(it), "kind", status)
 		return status
 	}
 	if err := fsutil.WriteNew(lrc, []byte(body), 0o644); err != nil && !errors.Is(err, fsutil.ErrExists) {
-		slog.Warn("lyrics write", "path", lrc, "err", err)
+		f.log().Warn("lyrics write", "path", lrc, "err", err)
 		return StatusError
 	}
-	slog.Info("lyrics", "track", label(it), "kind", status)
+	f.log().Info("lyrics", "track", label(it), "kind", status)
 	return status
 }
 
@@ -232,53 +260,105 @@ type record struct {
 	Synced       string  `json:"syncedLyrics"`
 }
 
-// lookup tries an exact match with the track artist, then the album artist,
-// then a search filtered by duration and similarity. nil means not found.
+// isLookupMiss reports status codes that mean LRCLIB rejected or has no match
+// for this specific query (404, or 400 e.g. out-of-range duration). Auth/WAF
+// errors like 401/403 are NOT treated as misses.
+func isLookupMiss(err error) bool {
+	return httpx.IsStatus(err, http.StatusNotFound) || httpx.IsStatus(err, http.StatusBadRequest)
+}
+
+// lookup tries exact matches with track artist, primary artist, and album
+// artist, then a search ranked by synced availability, album match, duration
+// closeness, and title/artist similarity. nil means not found.
 func (f *Fetcher) lookup(ctx context.Context, it *library.Item) (*record, error) {
 	dur := int(math.Round(it.Length.Seconds()))
 	fix := func(s string) string { r, _ := text.Repair(s); return r }
 	title, artist, album := fix(it.Title()), fix(it.Artist()), fix(it.Album())
-	artists := []string{artist}
-	if aa := fix(it.Tag("ALBUMARTIST")); aa != "" && text.Normalize(aa) != text.Normalize(artist) {
-		artists = append(artists, aa)
+	base := f.baseURL()
+
+	var artists []string
+	addArtist := func(a string) {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			return
+		}
+		norm := text.Normalize(a)
+		for _, prev := range artists {
+			if text.Normalize(prev) == norm {
+				return
+			}
+		}
+		artists = append(artists, a)
 	}
+	addArtist(artist)
+	addArtist(library.FirstArtist(artist))
+	addArtist(fix(it.Tag("ALBUMARTIST")))
+
 	for _, a := range artists {
 		q := url.Values{"artist_name": {a}, "track_name": {title}, "duration": {strconv.Itoa(dur)}}
 		if album != "" {
 			q.Set("album_name", album)
 		}
 		var rec record
-		err := f.http.JSON(ctx, "lrclib", BaseURL+"/get?"+q.Encode(), &rec)
+		err := f.http.JSON(ctx, "lrclib", base+"/get?"+q.Encode(), &rec)
 		if err == nil {
 			return &rec, nil
 		}
-		if !httpx.IsRejected(err) {
+		if !isLookupMiss(err) {
 			return nil, err
 		}
-		slog.Debug("lyrics get rejected", "track", label(it), "err", err)
+		f.log().Debug("lyrics get rejected", "track", label(it), "err", err)
 	}
 
-	q := url.Values{"track_name": {title}, "artist_name": {artist}}
+	q := url.Values{"track_name": {title}, "artist_name": {artists[0]}}
 	var recs []record
-	if err := f.http.JSON(ctx, "lrclib", BaseURL+"/search?"+q.Encode(), &recs); err != nil {
-		if httpx.IsRejected(err) {
+	if err := f.http.JSON(ctx, "lrclib", base+"/search?"+q.Encode(), &recs); err != nil {
+		if isLookupMiss(err) {
 			return nil, nil
 		}
 		return nil, err
 	}
+	return bestMatch(recs, title, artists, album, it.Length.Seconds(), f.cfg.Tolerance, f.cfg.Similarity), nil
+}
+
+func bestMatch(recs []record, title string, artists []string, album string, trackDur float64, tol int, minSim float64) *record {
 	var best *record
+	bestScore := -1.0
 	for i := range recs {
 		r := &recs[i]
-		if math.Abs(r.Duration-it.Length.Seconds()) > float64(f.cfg.Tolerance) ||
-			text.Similarity(r.Track, title) < f.cfg.Similarity ||
-			text.Similarity(r.Artist, artist) < f.cfg.Similarity {
+		diff := math.Abs(r.Duration - trackDur)
+		if diff > float64(tol) {
 			continue
 		}
-		if best == nil || r.Synced != "" && best.Synced == "" {
+		titleSim := text.Similarity(r.Track, title)
+		if titleSim < minSim {
+			continue
+		}
+		artistSim := 0.0
+		for _, a := range artists {
+			artistSim = max(artistSim, text.Similarity(r.Artist, a))
+		}
+		if artistSim < minSim {
+			continue
+		}
+		score := titleSim + artistSim
+		if strings.TrimSpace(r.Synced) != "" {
+			score += 10
+		} else if !r.Instrumental && strings.TrimSpace(r.Plain) != "" {
+			score += 1
+		}
+		if album != "" && r.Album != "" {
+			score += text.Similarity(r.Album, album) * 0.5
+		}
+		if tol > 0 {
+			score += (1 - diff/float64(tol)) * 0.25
+		}
+		if best == nil || score > bestScore {
 			best = r
+			bestScore = score
 		}
 	}
-	return best, nil
+	return best
 }
 
 func label(it *library.Item) string {

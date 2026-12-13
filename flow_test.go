@@ -88,7 +88,6 @@ func fakeServices(t *testing.T) *httptest.Server {
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	lyrics.BaseURL = srv.URL + "/lrclib"
 	return srv
 }
 
@@ -119,6 +118,7 @@ func attachServices(a *app, srv *httptest.Server) {
 		Fanart:      srv.URL + "/fanart",
 		LastFM:      srv.URL + "/lastfm",
 	}
+	a.lyricsURL = srv.URL + "/lrclib"
 }
 func read(t *testing.T, p string) string {
 	t.Helper()
