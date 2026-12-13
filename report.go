@@ -22,7 +22,7 @@ func cmdList(_ context.Context, a *app, args []string) error {
 	fs := flags("ls")
 	albumsMode := fs.Bool("a", false, "list albums")
 	format := fs.String("f", "", "output template, e.g. '$albumartist - $album ($year)'")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	bw := bufio.NewWriter(os.Stdout)
@@ -65,7 +65,7 @@ func cmdList(_ context.Context, a *app, args []string) error {
 
 func cmdStats(_ context.Context, a *app, args []string) error {
 	fs := flags("stats")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	q, err := query.Parse(fs.Args(), itemDefaults...)
@@ -146,7 +146,7 @@ const (
 
 func cmdMissing(_ context.Context, a *app, args []string) error {
 	fs := flags("missing")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	q, err := query.Parse(fs.Args(), albumDefaults...)
@@ -229,7 +229,7 @@ func cmdDupes(_ context.Context, a *app, args []string) error {
 	fs := flags("dupes")
 	albumsMode := fs.Bool("a", false, "duplicate albums (same album artist and title in several folders)")
 	keys := fs.String("k", "", "comma-separated key fields (default mb_trackid, else artist,title,length)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *albumsMode {

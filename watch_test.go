@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -92,6 +93,57 @@ func TestWatch(t *testing.T) {
 	items, _, _ := a.load()
 	if len(items) != 4 {
 		t.Errorf("index has %d items, want 4", len(items))
+	}
+}
+
+func TestWatchHealthzStuckPass(t *testing.T) {
+	w := &watcher{interval: time.Minute}
+
+	check := func() int {
+		rec := httptest.NewRecorder()
+		w.handleHealthz(rec, nil)
+		return rec.Code
+	}
+	if code := check(); code != 200 {
+		t.Fatalf("initial healthz = %d, want 200", code)
+	}
+	// Pass stuck for 2 hours must fail /healthz with 503.
+	w.passStarted.Store(time.Now().Add(-2 * time.Hour).UnixNano())
+	if code := check(); code != 503 {
+		t.Fatalf("stuck pass healthz = %d, want 503", code)
+	}
+	// Pass running for 5 seconds is healthy.
+	w.passStarted.Store(time.Now().Add(-5 * time.Second).UnixNano())
+	if code := check(); code != 200 {
+		t.Fatalf("active pass healthz = %d, want 200", code)
+	}
+	// Idle with stale lastPass must fail /healthz with 503.
+	w.passStarted.Store(0)
+	w.lastPass.Store(time.Now().Add(-10 * time.Minute).UnixNano())
+	if code := check(); code != 503 {
+		t.Fatalf("stale idle healthz = %d, want 503", code)
+	}
+}
+
+func TestParseFlagsOrderAndSafety(t *testing.T) {
+	fs := flags("art")
+	dry := fs.Bool("dry-run", false, "")
+	u := fs.String("url", "", "")
+	if err := parseFlags(fs, []string{"pink", "floyd", "--dry-run", "-album:=other", "--url", "https://example.com"}); err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if !*dry || *u != "https://example.com" {
+		t.Fatalf("dry=%v url=%q", *dry, *u)
+	}
+	if got := fs.Args(); len(got) != 3 || got[0] != "pink" || got[1] != "floyd" || got[2] != "-album:=other" {
+		t.Fatalf("pos args = %v", got)
+	}
+
+	// Typo in long flag must error instead of silently executing live.
+	fs2 := flags("art")
+	fs2.Bool("dry-run", false, "")
+	if err := parseFlags(fs2, []string{"pink", "--dryrun"}); err == nil {
+		t.Fatal("typo --dryrun did not error")
 	}
 }
 

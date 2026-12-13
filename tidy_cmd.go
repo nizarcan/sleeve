@@ -7,15 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/nizarcan/sleeve/internal/library"
 	"github.com/nizarcan/sleeve/internal/navidrome"
 	"github.com/nizarcan/sleeve/internal/scan"
 	"github.com/nizarcan/sleeve/internal/split"
@@ -23,16 +25,20 @@ import (
 )
 
 func (a *app) navidrome() *navidrome.Client {
+	if a.nd != nil {
+		return a.nd
+	}
 	n := a.cfg.Navidrome
 	if n.URL == "" {
 		return nil
 	}
 	c := navidrome.New(n.URL, n.User, n.Password)
-	c.Poll = navidromePoll
+	if a.navidromePoll > 0 {
+		c.Poll = a.navidromePoll
+	}
+	a.nd = c
 	return c
 }
-
-var navidromePoll = 2 * time.Second
 
 // remember records the current modification time of folders we changed, so
 // later settle checks do not mistake our own work for new activity.
@@ -60,20 +66,31 @@ type tidyRun struct {
 }
 
 // planTidy plans renames and lean for folders that have settled. The index
-// must be current.
-func planTidy(a *app, settle time.Duration, lean bool) (*tidyRun, error) {
-	items, _, err := a.load()
-	if err != nil {
-		return nil, err
+// must be current. If items is non-nil it is reused instead of querying SQLite.
+func planTidy(a *app, items []*library.Item, settle time.Duration, lean bool) (*tidyRun, error) {
+	if items == nil {
+		var err error
+		items, err = a.db.Items()
+		if err != nil {
+			return nil, err
+		}
 	}
 	snap, err := tidy.Take(a.cfg.Directory, a.cfg.Scan.Ignore, settle, a.ours)
 	if err != nil {
 		return nil, err
 	}
+	audioExts := a.cfg.Scan.AudioExtSet()
 	run := &tidyRun{}
-	run.plan, run.waiting = tidy.Build(items, snap.Paths(), a.disc).Settled(snap)
+	run.plan, run.waiting = tidy.BuildWith(items, snap.Paths(), tidy.BuildOptions{
+		Disc:      a.disc,
+		AudioExts: audioExts,
+	}).Settled(snap)
 	if lean {
-		run.lean = tidy.PlanLean(a.cfg.Directory, snap, a.cfg.Tidy.Keep)
+		run.lean = tidy.PlanLeanWith(a.cfg.Directory, snap, tidy.LeanOptions{
+			Keep:          a.cfg.Tidy.Keep,
+			AudioExts:     audioExts,
+			CoverFilename: a.cfg.Art.Filename,
+		})
 	}
 	return run, nil
 }
@@ -107,22 +124,43 @@ func applyTidy(ctx context.Context, a *app, run *tidyRun) (int, error) {
 	defer uf.Close()
 	undoPath := uf.Name()
 
+	audioExts := a.cfg.Scan.AudioExtSet()
+	movedAudio := map[string]bool{}
+	onMove := func(w *library.Writer) func(tidy.Move) error {
+		return func(m tidy.Move) error {
+			e := strings.ToLower(path.Ext(m.Src))
+			if audioExts[e] || movedAudio[m.Src] {
+				delete(movedAudio, m.Src)
+				movedAudio[m.Dst] = true
+				return w.RenameItem(m.Src, m.Dst)
+			}
+			return nil
+		}
+	}
+
 	w := a.db.Writer()
 	moved := 0
 	err = aligned(ctx, a.navidrome(), func() error {
-		n, err := tidy.Apply(root, run.plan, uf, func(m tidy.Move) error { return w.RenameItem(m.Src, m.Dst) })
+		n, err := tidy.Apply(root, run.plan, uf, onMove(w))
 		moved = n
 		slog.Info("tidy", "moved", n, "releases", len(run.plan.Releases), "undo", undoPath)
 		if err != nil {
+			_ = w.Flush()
 			return err
 		}
 		a.remember(run.plan.Touched())
 		var touched []string
 		for _, r := range run.plan.Releases {
 			if err := w.RenameAlbumDir(r.Source, r.Dest); err != nil {
+				_ = w.Flush()
 				return err
 			}
 			touched = append(touched, r.Source, r.Dest)
+		}
+		// Flush SQLite immediately after moves complete, before the second
+		// Navidrome scan, so disk and DB stay in sync even if interrupted.
+		if err := w.Flush(); err != nil {
+			return err
 		}
 		if run.lean == nil {
 			return nil
@@ -133,7 +171,11 @@ func applyTidy(ctx context.Context, a *app, run *tidyRun) (int, error) {
 			return err
 		}
 		snap.Allow(touched)
-		lp := tidy.PlanLean(root, snap, a.cfg.Tidy.Keep)
+		lp := tidy.PlanLeanWith(root, snap, tidy.LeanOptions{
+			Keep:          a.cfg.Tidy.Keep,
+			AudioExts:     audioExts,
+			CoverFilename: a.cfg.Art.Filename,
+		})
 		if err := tidy.ApplyLean(root, lp, uf); err != nil {
 			return err
 		}
@@ -141,9 +183,6 @@ func applyTidy(ctx context.Context, a *app, run *tidyRun) (int, error) {
 		slog.Info("lean", "result", lp.Summary())
 		return nil
 	})
-	if ferr := w.Flush(); err == nil {
-		err = ferr
-	}
 	if err != nil {
 		return moved, fmt.Errorf("%w (undo log: %s)", err, undoPath)
 	}
@@ -171,7 +210,11 @@ func runHook(ctx context.Context, a *app, p *tidy.Plan) {
 	for _, r := range p.Releases {
 		ev.Releases = append(ev.Releases, hookRelease{r.Source, r.Dest, len(r.Moves)})
 	}
-	body, _ := json.Marshal(ev)
+	body, err := json.Marshal(ev)
+	if err != nil {
+		slog.Warn("hook marshal failed", "err", err)
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", a.cfg.Tidy.Hook)
@@ -196,7 +239,7 @@ func cmdTidy(ctx context.Context, a *app, args []string) error {
 	maxRel := fs.Int("max-releases", a.cfg.Tidy.MaxReleases, "refuse to apply larger plans")
 	settle := fs.Duration("settle", a.cfg.Tidy.Settle, "skip folders changed more recently than this")
 	list := fs.Bool("list", false, "print every move, deletion and note")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -207,21 +250,21 @@ func cmdTidy(ctx context.Context, a *app, args []string) error {
 		}
 		defer f.Close()
 		w := a.db.Writer()
-		err = aligned(ctx, a.navidrome(), func() error {
+		return aligned(ctx, a.navidrome(), func() error {
 			n, err := tidy.Undo(a.cfg.Directory, f, func(m tidy.Move) error { return w.RenameItem(m.Src, m.Dst) })
 			slog.Info("undo", "renamed", n)
+			if ferr := w.Flush(); err == nil {
+				err = ferr
+			}
 			return err
 		})
-		if ferr := w.Flush(); err == nil {
-			err = ferr
-		}
-		return err
 	}
 
-	if err := doScan(ctx, a, scan.Options{}); err != nil {
+	items, _, err := doScanLoad(ctx, a, scan.Options{})
+	if err != nil {
 		return err
 	}
-	run, err := planTidy(a, *settle, !*noLean)
+	run, err := planTidy(a, items, *settle, !*noLean)
 	if err != nil {
 		return err
 	}
@@ -230,7 +273,7 @@ func cmdTidy(ctx context.Context, a *app, args []string) error {
 		fmt.Println("\ndry run; rerun with --apply")
 		return nil
 	}
-	if len(run.plan.Releases) > *maxRel {
+	if *maxRel > 0 && len(run.plan.Releases) > *maxRel {
 		return fmt.Errorf("%d releases to move exceeds --max-releases %d; review the plan", len(run.plan.Releases), *maxRel)
 	}
 	_, err = applyTidy(ctx, a, run)
@@ -283,13 +326,8 @@ func printPlan(run *tidyRun, list bool) {
 		for _, n := range p.Notes {
 			kinds[n.Kind] = append(kinds[n.Kind], n.Path)
 		}
-		var ks []string
-		for k := range kinds {
-			ks = append(ks, k)
-		}
-		sort.Strings(ks)
 		fmt.Println("left in place:")
-		for _, k := range ks {
+		for _, k := range slices.Sorted(maps.Keys(kinds)) {
 			fmt.Printf("  %s: %d\n", k, len(kinds[k]))
 			if list {
 				for _, p := range kinds[k] {
@@ -324,10 +362,10 @@ func cmdSplit(ctx context.Context, a *app, args []string) error {
 	album := fs.String("album", "", "album (default: cue TITLE)")
 	year := fs.Int("year", 0, "year (default: cue REM DATE)")
 	strip := fs.String("strip", "", "regex removed from track titles, e.g. '^[A-D]\\d+\\.\\s*'")
-	cover := fs.String("cover", "", "image in DIR to use as cover.jpg")
+	cover := fs.String("cover", "", "image in DIR to use as cover")
 	originals := fs.String("originals", a.cfg.Split.Originals, "move the source rip here (outside the library)")
 	dry := fs.Bool("dry-run", false, "show the result without writing")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() == 0 {
@@ -335,7 +373,10 @@ func cmdSplit(ctx context.Context, a *app, args []string) error {
 		if err != nil {
 			return err
 		}
-		lp := tidy.PlanLean(a.cfg.Directory, snap, nil)
+		lp := tidy.PlanLeanWith(a.cfg.Directory, snap, tidy.LeanOptions{
+			AudioExts:     a.cfg.Scan.AudioExtSet(),
+			CoverFilename: a.cfg.Art.Filename,
+		})
 		if len(lp.Rips) == 0 {
 			fmt.Println("no unsplit single-file rips")
 		}
@@ -347,8 +388,22 @@ func cmdSplit(ctx context.Context, a *app, args []string) error {
 	if fs.NArg() > 1 {
 		return errors.New("split takes one folder")
 	}
-	opt := split.Options{Root: a.cfg.Directory, Dir: fs.Arg(0), Cue: *cue, Encoding: *enc, Artist: *artist,
-		Album: *album, Year: *year, Cover: *cover, Originals: *originals, DryRun: *dry}
+	opt := split.Options{
+		Root:        a.cfg.Directory,
+		Dir:         fs.Arg(0),
+		Cue:         *cue,
+		Encoding:    *enc,
+		Artist:      *artist,
+		Album:       *album,
+		Year:        *year,
+		Cover:       *cover,
+		Originals:   *originals,
+		DryRun:      *dry,
+		ArtMaxWidth: a.cfg.Art.MaxWidth,
+		ArtMinWidth: a.cfg.Art.MinWidth,
+		ArtQuality:  a.cfg.Art.Quality,
+		ArtFilename: a.cfg.Art.Filename,
+	}
 	if *strip != "" {
 		re, err := regexp.Compile(*strip)
 		if err != nil {
@@ -363,7 +418,13 @@ func cmdSplit(ctx context.Context, a *app, args []string) error {
 	if err != nil || *dry {
 		return err
 	}
-	slog.Info("split verified", "pcm_md5", res.PCMMD5, "originals", path.Join(*originals, fs.Arg(0)))
+	origDir := fs.Arg(0)
+	if filepath.IsAbs(origDir) {
+		if r, rerr := filepath.Rel(a.cfg.Directory, origDir); rerr == nil {
+			origDir = r
+		}
+	}
+	slog.Info("split verified", "pcm_md5", res.PCMMD5, "originals", filepath.Join(*originals, origDir))
 	slog.Info("the old single-file entry shows under Navidrome's Missing Files; lyrics and art arrive with the next run")
 	return doScan(ctx, a, scan.Options{})
 }

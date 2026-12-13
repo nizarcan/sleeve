@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sync/atomic"
 	"time"
 
 	"github.com/nizarcan/sleeve/internal/art"
+	"github.com/nizarcan/sleeve/internal/library"
 	"github.com/nizarcan/sleeve/internal/lyrics"
 	"github.com/nizarcan/sleeve/internal/scan"
 )
@@ -20,7 +22,7 @@ type watcher struct {
 	pending     bool // releases were held back last pass
 	maintained  time.Time
 	lastPass    atomic.Int64
-	passRunning atomic.Bool
+	passStarted atomic.Int64 // UnixNano while a pass is running, 0 when idle
 }
 
 // cmdWatch keeps the library up to date: each pass indexes changes, tidies
@@ -32,7 +34,7 @@ func cmdWatch(ctx context.Context, a *app, args []string) error {
 	interval := fs.Duration("interval", a.cfg.Watch.Interval, "time between passes")
 	listen := fs.String("listen", a.cfg.Watch.Listen, "address for /healthz and POST /trigger (empty: off)")
 	doTidy := fs.Bool("tidy", a.cfg.Watch.Tidy, "tidy settled new releases (moves files)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	w := &watcher{a: a, tidy: *doTidy, interval: max(*interval, time.Second)}
@@ -40,14 +42,7 @@ func cmdWatch(ctx context.Context, a *app, args []string) error {
 
 	if *listen != "" {
 		mux := http.NewServeMux()
-		mux.HandleFunc("/healthz", func(rw http.ResponseWriter, _ *http.Request) {
-			last := time.Unix(0, w.lastPass.Load())
-			if w.lastPass.Load() == 0 || w.passRunning.Load() || time.Since(last) < 3*w.interval+time.Minute {
-				rw.Write([]byte("ok\n"))
-				return
-			}
-			http.Error(rw, "last pass "+last.Format(time.RFC3339), http.StatusServiceUnavailable)
-		})
+		mux.HandleFunc("/healthz", w.handleHealthz)
 		mux.HandleFunc("/trigger", func(rw http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				http.Error(rw, "POST only", http.StatusMethodNotAllowed)
@@ -65,30 +60,61 @@ func cmdWatch(ctx context.Context, a *app, args []string) error {
 				slog.Error("watch: http", "err", err)
 			}
 		}()
-		defer srv.Shutdown(context.Background())
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(shutCtx)
+		}()
 	}
 
 	slog.Info("watch: started", "directory", a.cfg.Directory, "interval", w.interval, "tidy", w.tidy,
 		"navidrome", a.cfg.Navidrome.URL != "", "listen", *listen)
-	tick := time.NewTicker(w.interval)
-	defer tick.Stop()
+	timer := time.NewTimer(w.interval)
+	defer timer.Stop()
 	for {
 		w.pass(ctx)
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(w.interval)
 		select {
 		case <-ctx.Done():
 			slog.Info("watch: stopped")
 			return nil
-		case <-tick.C:
+		case <-timer.C:
 		case <-trigger:
 			slog.Info("watch: triggered")
 		}
 	}
 }
 
+func (w *watcher) handleHealthz(rw http.ResponseWriter, _ *http.Request) {
+	maxStale := 3*w.interval + time.Minute
+	maxRun := max(maxStale, 30*time.Minute)
+	if started := w.passStarted.Load(); started > 0 {
+		if el := time.Since(time.Unix(0, started)); el < maxRun {
+			_, _ = rw.Write([]byte("ok\n"))
+			return
+		} else {
+			http.Error(rw, fmt.Sprintf("pass stuck for %s", el.Round(time.Second)), http.StatusServiceUnavailable)
+			return
+		}
+	}
+	last := w.lastPass.Load()
+	if last == 0 || time.Since(time.Unix(0, last)) < maxStale {
+		_, _ = rw.Write([]byte("ok\n"))
+		return
+	}
+	http.Error(rw, "last pass "+time.Unix(0, last).Format(time.RFC3339), http.StatusServiceUnavailable)
+}
+
 func (w *watcher) pass(ctx context.Context) {
-	w.passRunning.Store(true)
+	w.passStarted.Store(time.Now().UnixNano())
 	defer func() {
-		w.passRunning.Store(false)
+		w.passStarted.Store(0)
 		w.lastPass.Store(time.Now().UnixNano())
 	}()
 	a := w.a
@@ -101,31 +127,52 @@ func (w *watcher) pass(ctx context.Context) {
 		return
 	}
 	changed := res.New+res.Updated+res.Removed > 0
+	var items []*library.Item
+	var albums []*library.Album
 	if changed {
 		slog.Info("watch: scan", "result", res.String())
-		_, albums, err := a.load()
-		if err == nil {
-			a.db.PruneAlbumStates(albums)
+		if res.Removed > 0 || res.Updated > 0 {
+			items, albums, err = a.load()
+			if err != nil {
+				slog.Error("watch: load", "err", err)
+				return
+			}
+			if _, err := a.db.PruneAlbumStates(albums); err != nil {
+				slog.Warn("watch: prune album states", "err", err)
+			}
 		}
 	}
 
 	moved := 0
 	if w.tidy && (changed || w.pending) {
-		moved = w.tidyPass(ctx)
+		moved = w.tidyPass(ctx, items)
+		if moved > 0 {
+			// Paths changed on disk and in DB; invalidate cached snapshot.
+			items, albums = nil, nil
+		}
 	}
 	if ctx.Err() != nil {
 		return
 	}
 
 	if changed || moved > 0 || time.Since(w.maintained) >= a.cfg.Watch.Maintenance {
-		items, albums, err := a.load()
-		if err != nil {
-			slog.Error("watch: load", "err", err)
+		if items == nil {
+			items, albums, err = a.load()
+			if err != nil {
+				slog.Error("watch: load", "err", err)
+				return
+			}
+		}
+		if _, err := doArt(ctx, a, albums, art.Options{}); err != nil && ctx.Err() == nil {
+			slog.Error("watch: art", "err", err)
+		}
+		if ctx.Err() != nil {
 			return
 		}
-		doArt(ctx, a, albums, art.Options{})
 		doLyrics(ctx, a, items, lyrics.Options{})
-		w.maintained = time.Now()
+		if ctx.Err() == nil {
+			w.maintained = time.Now()
+		}
 	}
 	// Moves already ran between two Navidrome scans; new files need one.
 	if changed && moved == 0 {
@@ -139,9 +186,9 @@ func (w *watcher) pass(ctx context.Context) {
 
 // tidyPass moves at most tidy.max_releases settled releases per pass and
 // remembers whether more are waiting.
-func (w *watcher) tidyPass(ctx context.Context) int {
+func (w *watcher) tidyPass(ctx context.Context, items []*library.Item) int {
 	a := w.a
-	run, err := planTidy(a, a.cfg.Tidy.Settle, true)
+	run, err := planTidy(a, items, a.cfg.Tidy.Settle, true)
 	if err != nil {
 		slog.Error("watch: tidy plan", "err", err)
 		return 0

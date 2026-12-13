@@ -20,6 +20,7 @@ import (
 	"github.com/nizarcan/sleeve/internal/httpx"
 	"github.com/nizarcan/sleeve/internal/library"
 	"github.com/nizarcan/sleeve/internal/lyrics"
+	"github.com/nizarcan/sleeve/internal/navidrome"
 	"github.com/nizarcan/sleeve/internal/query"
 	"github.com/nizarcan/sleeve/internal/scan"
 )
@@ -29,7 +30,7 @@ var version = "dev"
 const usage = `usage: sleeve [-c config] [-v|-q] <command> [flags] [query]
 
 config: -c, $SLEEVE_CONFIG or ~/.config/sleeve/config.yaml;
-        $SLEEVE_DIRECTORY and $SLEEVE_LIBRARY override directory and library
+        $SLEEVE_DIRECTORY, $SLEEVE_LIBRARY and $SLEEVE_DATABASE_MODE override defaults
 
 commands:
   run      scan, then art, then lyrics (the nightly job)
@@ -49,17 +50,19 @@ commands:
   config   print the effective configuration
   version  print the version
 
-query: word, field:value, field:=exact, field::regex, field:1..9, ^negated
+query: word, field:value, field:=exact, field::regex, field:1..9, ^negated, a , b (OR)
 `
 
 type app struct {
-	ours         map[string]time.Time // folder mtimes after our own changes
-	cfg          *config.Config
-	db           *library.DB
-	disc         *regexp.Regexp
-	http         *httpx.Client
-	artEndpoints art.Endpoints
-	lyricsURL    string
+	ours          map[string]time.Time // folder mtimes after our own changes
+	cfg           *config.Config
+	db            *library.DB
+	disc          *regexp.Regexp
+	http          *httpx.Client
+	nd            *navidrome.Client
+	navidromePoll time.Duration
+	artEndpoints  art.Endpoints
+	lyricsURL     string
 }
 
 func main() {
@@ -116,8 +119,15 @@ func run() int {
 				*k = "(set)"
 			}
 		}
-		out, _ := yaml.Marshal(&shown)
-		os.Stdout.Write(out)
+		out, err := yaml.Marshal(&shown)
+		if err != nil {
+			slog.Error("config", "err", err)
+			return 1
+		}
+		if _, err := os.Stdout.Write(out); err != nil {
+			slog.Error("config", "err", err)
+			return 1
+		}
 		return 0
 	}
 	fn := commands[cmd]
@@ -131,7 +141,7 @@ func run() int {
 		slog.Error("scan.disc_folder", "err", err)
 		return 2
 	}
-	db, err := library.Open(cfg.Library)
+	db, err := library.OpenMode(cfg.Library, cfg.DatabaseMode)
 	if err != nil {
 		slog.Error("library", "err", err)
 		return 1
@@ -160,37 +170,81 @@ func flags(name string) *flag.FlagSet {
 	return fs
 }
 
+// parseFlags parses flags appearing anywhere in args (before "--"), while
+// preserving single-dash negated query terms (like "-album:=am") that are not
+// defined flags on fs. Unknown "--long" flags are still passed to fs.Parse so
+// typos like "--dryrun" fail loudly instead of silently executing live.
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	type boolFlag interface {
+		IsBoolFlag() bool
+	}
+	defined := map[string]bool{} // flag name -> isBool
+	fs.VisitAll(func(f *flag.Flag) {
+		bf, ok := f.Value.(boolFlag)
+		defined[f.Name] = ok && bf.IsBoolFlag()
+	})
+
+	var flagArgs, posArgs []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			posArgs = append(posArgs, args[i+1:]...)
+			break
+		}
+		if len(arg) > 1 && arg[0] == '-' {
+			isLong := strings.HasPrefix(arg, "--")
+			trimmed := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+			name, _, hasEq := strings.Cut(trimmed, "=")
+			isBool, known := defined[name]
+			if known || name == "h" || name == "help" || isLong {
+				flagArgs = append(flagArgs, arg)
+				if known && !isBool && !hasEq && i+1 < len(args) {
+					i++
+					flagArgs = append(flagArgs, args[i])
+				}
+				continue
+			}
+		}
+		posArgs = append(posArgs, arg)
+	}
+	combined := flagArgs
+	if len(posArgs) > 0 {
+		combined = append(combined, "--")
+		combined = append(combined, posArgs...)
+	}
+	return fs.Parse(combined)
+}
+
 var (
 	itemDefaults  = []string{"artist", "albumartist", "album", "title", "path"}
 	albumDefaults = []string{"albumartist", "album", "dir"}
 )
 
 func (a *app) load() ([]*library.Item, []*library.Album, error) {
-	items, albums, err := a.db.Load(a.disc)
-	if err != nil {
-		return nil, nil, err
-	}
-	return items, albums, nil
+	return a.db.Load(a.disc)
 }
 
 func cmdRun(ctx context.Context, a *app, args []string) error {
 	fs := flags("run")
 	full := fs.Bool("full", false, "re-read unchanged files")
 	dry := fs.Bool("dry-run", false, "report art/lyrics without writing")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	var failed []string
-	if err := doScan(ctx, a, scan.Options{Full: *full}); err != nil {
+	items, albums, err := doScanLoad(ctx, a, scan.Options{Full: *full})
+	if err != nil {
 		if ctx.Err() != nil {
 			return err
 		}
 		slog.Error("scan", "err", err)
 		failed = append(failed, "scan")
 	}
-	_, albums, err := a.load()
-	if err != nil {
-		return err
+	if items == nil {
+		items, albums, err = a.load()
+		if err != nil {
+			return err
+		}
 	}
 	if r, err := doArt(ctx, a, albums, art.Options{DryRun: *dry}); err != nil {
 		slog.Error("art", "err", err)
@@ -201,10 +255,7 @@ func cmdRun(ctx context.Context, a *app, args []string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	items, _, err := a.load()
-	if err != nil {
-		return err
-	}
+	// doArt never modifies the items table, so reuse the already-loaded items.
 	if r := doLyrics(ctx, a, items, lyrics.Options{DryRun: *dry}); systemic(r.Errors, r.Attempted()) {
 		failed = append(failed, "lyrics")
 	}
@@ -225,29 +276,40 @@ func systemic(errors, attempted int) bool {
 }
 
 func doScan(ctx context.Context, a *app, opt scan.Options) error {
+	_, _, err := doScanLoad(ctx, a, opt)
+	return err
+}
+
+// doScanLoad runs an incremental scan and, when tracks were removed or updated,
+// loads the library once to prune stale album state — returning the loaded
+// snapshot so callers (like cmdRun) avoid reloading SQLite.
+func doScanLoad(ctx context.Context, a *app, opt scan.Options) ([]*library.Item, []*library.Album, error) {
 	start := time.Now()
 	res, err := scan.Run(ctx, a.cfg, a.db, opt)
 	slog.Info("scan", "result", res.String(), "took", time.Since(start).Round(time.Millisecond))
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	_, albums, err := a.load()
+	if res.Removed == 0 && res.Updated == 0 {
+		return nil, nil, nil
+	}
+	items, albums, err := a.load()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if n, err := a.db.PruneAlbumStates(albums); err != nil {
-		return err
+		return items, albums, err
 	} else if n > 0 {
 		slog.Debug("pruned album state", "count", n)
 	}
-	return nil
+	return items, albums, nil
 }
 
 func cmdScan(ctx context.Context, a *app, args []string) error {
 	fs := flags("scan")
 	full := fs.Bool("full", false, "re-read unchanged files")
 	force := fs.Bool("force-prune", false, "drop vanished items even past prune_max_ratio")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	return doScan(ctx, a, scan.Options{Full: *full, ForcePrune: *force})
@@ -272,7 +334,7 @@ func cmdArt(ctx context.Context, a *app, args []string) error {
 	dry := fs.Bool("dry-run", false, "report without writing")
 	recheck := fs.Bool("recheck", false, "ignore cached misses")
 	u := fs.String("url", "", "use this image for the single matching album")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	q, err := query.Parse(fs.Args(), albumDefaults...)
@@ -310,14 +372,14 @@ func cmdLyrics(ctx context.Context, a *app, args []string) error {
 	fs := flags("lyrics")
 	dry := fs.Bool("dry-run", false, "report without writing")
 	recheck := fs.Bool("recheck", false, "ignore cached misses")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	q, err := query.Parse(fs.Args(), itemDefaults...)
 	if err != nil {
 		return err
 	}
-	items, _, err := a.load()
+	items, err := a.db.Items()
 	if err != nil {
 		return err
 	}

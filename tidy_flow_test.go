@@ -80,7 +80,7 @@ func TestTidyFlow(t *testing.T) {
 		t.Fatal("dry run moved files")
 	}
 
-	navidromePoll = time.Millisecond
+	a.navidromePoll = time.Millisecond
 	if err := cmdTidy(ctx, a, []string{"--apply"}); err != nil {
 		t.Fatal(err)
 	}
