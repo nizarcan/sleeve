@@ -40,3 +40,23 @@ func TestMatch(t *testing.T) {
 		t.Error("bad regex accepted")
 	}
 }
+
+func TestAccentFoldingAndOrClauses(t *testing.T) {
+	b := rec{"artist": "Beyoncé", "album": "Lemonade", "year": "2016"}
+	q, err := Parse([]string{"artist:beyonce"}, "artist")
+	if err != nil || !q.Match(b) {
+		t.Fatalf("accent-insensitive substring failed: err=%v", err)
+	}
+	q, err = Parse([]string{"artist:=beyonce"}, "artist")
+	if err != nil || !q.Match(b) {
+		t.Fatalf("accent-insensitive exact match failed: err=%v", err)
+	}
+
+	orQ, err := Parse([]string{"artist:muse", ",", "artist:beyonce", "year:2016"}, "artist")
+	if err != nil || !orQ.Match(b) {
+		t.Fatalf("OR clause match failed: err=%v", err)
+	}
+	if orQ.Match(rec{"artist": "Blur", "year": "2016"}) {
+		t.Fatal("OR clause false positive")
+	}
+}

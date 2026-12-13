@@ -11,6 +11,29 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+// Fold lowercases s and strips combining diacritics while preserving spacing
+// and punctuation, with an ASCII fast path.
+func Fold(s string) string {
+	ascii := true
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return strings.ToLower(s)
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range norm.NFKD.String(s) {
+		if !unicode.Is(unicode.Mn, r) {
+			b.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return b.String()
+}
+
 // Normalize folds case, strips accents and drops everything but letters and digits.
 func Normalize(s string) string {
 	var b strings.Builder

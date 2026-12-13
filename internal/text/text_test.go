@@ -57,3 +57,17 @@ func TestRepair(t *testing.T) {
 		}
 	}
 }
+
+func TestFold(t *testing.T) {
+	cases := map[string]string{
+		"Beyoncé":   "beyonce",
+		"Sigur Rós": "sigur ros",
+		"AM":        "am",
+		"Café 123":  "cafe 123",
+	}
+	for in, want := range cases {
+		if got := Fold(in); got != want {
+			t.Errorf("Fold(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

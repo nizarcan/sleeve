@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bufio"
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"os"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -22,12 +25,14 @@ func cmdList(_ context.Context, a *app, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	items, albums, err := a.load()
-	if err != nil {
-		return err
-	}
+	bw := bufio.NewWriter(os.Stdout)
+	defer bw.Flush()
 	if *albumsMode {
 		q, err := query.Parse(fs.Args(), albumDefaults...)
+		if err != nil {
+			return err
+		}
+		_, albums, err := a.load()
 		if err != nil {
 			return err
 		}
@@ -36,11 +41,15 @@ func cmdList(_ context.Context, a *app, args []string) error {
 			f = "$albumartist - $album ($year)"
 		}
 		for _, al := range query.Filter(q, albums) {
-			fmt.Println(os.Expand(f, al.Field))
+			fmt.Fprintln(bw, os.Expand(f, al.Field))
 		}
-		return nil
+		return bw.Flush()
 	}
 	q, err := query.Parse(fs.Args(), itemDefaults...)
+	if err != nil {
+		return err
+	}
+	items, err := a.db.Items()
 	if err != nil {
 		return err
 	}
@@ -49,9 +58,9 @@ func cmdList(_ context.Context, a *app, args []string) error {
 		f = "$artist - $album - $title"
 	}
 	for _, it := range query.Filter(q, items) {
-		fmt.Println(os.Expand(f, it.Field))
+		fmt.Fprintln(bw, os.Expand(f, it.Field))
 	}
-	return nil
+	return bw.Flush()
 }
 
 func cmdStats(_ context.Context, a *app, args []string) error {
@@ -63,7 +72,7 @@ func cmdStats(_ context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	items, _, err := a.load()
+	items, err := a.db.Items()
 	if err != nil {
 		return err
 	}
@@ -91,9 +100,9 @@ func cmdStats(_ context.Context, a *app, args []string) error {
 		lyr[orNone(it.LyricsStatus)]++
 		artists[text.Normalize(it.AlbumArtist())] = true
 	}
-	art := map[string]int{}
+	artCounts := map[string]int{}
 	for _, al := range albums {
-		art[orNone(states[[2]string{al.Dir, al.Key}].ArtStatus)]++
+		artCounts[orNone(states[[2]string{al.Dir, al.Key}].ArtStatus)]++
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
@@ -104,7 +113,7 @@ func cmdStats(_ context.Context, a *app, args []string) error {
 	fmt.Fprintf(w, "length\t%s\n", length.Round(time.Minute))
 	fmt.Fprintf(w, "unreadable\t%d\n", unreadable)
 	fmt.Fprintf(w, "formats\t%s\n", counts(formats))
-	fmt.Fprintf(w, "art\t%s\n", counts(art))
+	fmt.Fprintf(w, "art\t%s\n", counts(artCounts))
 	fmt.Fprintf(w, "lyrics\t%s\n", counts(lyr))
 	return w.Flush()
 }
@@ -117,17 +126,23 @@ func orNone(s string) string {
 }
 
 func counts(m map[string]int) string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool { return m[keys[i]] > m[keys[j]] || m[keys[i]] == m[keys[j]] && keys[i] < keys[j] })
+	keys := slices.SortedFunc(maps.Keys(m), func(a, b string) int {
+		if c := cmp.Compare(m[b], m[a]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
 	parts := make([]string, len(keys))
 	for i, k := range keys {
 		parts[i] = fmt.Sprintf("%s=%d", k, m[k])
 	}
 	return strings.Join(parts, " ")
 }
+
+const (
+	maxReasonableDiscs  = 100
+	maxReasonableTracks = 999
+)
 
 func cmdMissing(_ context.Context, a *app, args []string) error {
 	fs := flags("missing")
@@ -143,48 +158,71 @@ func cmdMissing(_ context.Context, a *app, args []string) error {
 		return err
 	}
 	for _, al := range query.Filter(q, albums) {
-		type disc struct {
-			total int
-			have  map[int]bool
-		}
-		discs := map[int]*disc{}
-		for _, it := range al.Items {
-			d, _ := it.Disc()
-			n, t := it.Track()
-			if discs[d] == nil {
-				discs[d] = &disc{have: map[int]bool{}}
-			}
-			discs[d].have[n] = true
-			discs[d].total = max(discs[d].total, t)
-		}
-		var nums []int
-		for d := range discs {
-			nums = append(nums, d)
-		}
-		sort.Ints(nums)
-		var gaps []string
-		for _, d := range nums {
-			ds := discs[d]
-			top := ds.total
-			for n := range ds.have {
-				top = max(top, n)
-			}
-			for n := 1; n <= top; n++ {
-				if ds.have[n] {
-					continue
-				}
-				if len(nums) > 1 || d > 1 {
-					gaps = append(gaps, fmt.Sprintf("%d-%d", d, n))
-				} else {
-					gaps = append(gaps, strconv.Itoa(n))
-				}
-			}
-		}
-		if len(gaps) > 0 {
+		if gaps := missingGaps(al); len(gaps) > 0 {
 			fmt.Printf("%s - %s: missing %s\n", al.AlbumArtist, al.Name, strings.Join(gaps, ", "))
 		}
 	}
 	return nil
+}
+
+func missingGaps(al *library.Album) []string {
+	type disc struct {
+		total int
+		have  map[int]bool
+	}
+	discs := map[int]*disc{}
+	discTotal := 0
+	maxDisc := 0
+	for _, it := range al.Items {
+		d, dt := it.Disc()
+		n, t := it.Track()
+		if discs[d] == nil {
+			discs[d] = &disc{have: map[int]bool{}}
+		}
+		if n > 0 && n <= maxReasonableTracks {
+			discs[d].have[n] = true
+		}
+		if t > 0 && t <= maxReasonableTracks {
+			discs[d].total = max(discs[d].total, t)
+		}
+		if d > 0 && d <= maxReasonableDiscs {
+			maxDisc = max(maxDisc, d)
+		}
+		if dt > 0 && dt <= maxReasonableDiscs {
+			discTotal = max(discTotal, dt)
+		}
+	}
+	topDisc := max(maxDisc, discTotal)
+	nums := slices.Sorted(maps.Keys(discs))
+	multiDisc := len(nums) > 1 || topDisc > 1
+
+	var gaps []string
+	// Report completely missing numbered discs (e.g. disc 2 absent between 1 and 3).
+	if multiDisc {
+		for d := 1; d <= topDisc; d++ {
+			if discs[d] == nil {
+				gaps = append(gaps, fmt.Sprintf("disc %d", d))
+			}
+		}
+	}
+	for _, d := range nums {
+		ds := discs[d]
+		top := ds.total
+		for n := range ds.have {
+			top = max(top, n)
+		}
+		for n := 1; n <= top; n++ {
+			if ds.have[n] {
+				continue
+			}
+			if multiDisc {
+				gaps = append(gaps, fmt.Sprintf("%d-%d", d, n))
+			} else {
+				gaps = append(gaps, strconv.Itoa(n))
+			}
+		}
+	}
+	return gaps
 }
 
 func cmdDupes(_ context.Context, a *app, args []string) error {
@@ -194,12 +232,12 @@ func cmdDupes(_ context.Context, a *app, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	items, albums, err := a.load()
-	if err != nil {
-		return err
-	}
 	if *albumsMode {
 		q, err := query.Parse(fs.Args(), albumDefaults...)
+		if err != nil {
+			return err
+		}
+		_, albums, err := a.load()
 		if err != nil {
 			return err
 		}
@@ -228,39 +266,107 @@ func cmdDupes(_ context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	keyOf := func(it *library.Item) string {
-		if *keys != "" {
-			var parts []string
-			for _, k := range strings.Split(*keys, ",") {
-				parts = append(parts, text.Normalize(it.Field(strings.TrimSpace(k))))
-			}
-			return strings.Join(parts, "\x00")
-		}
-		if id := it.Field("mb_trackid"); id != "" {
-			return "mb:" + id
-		}
-		// Lengths are bucketed to 3s so re-encodes of the same take collide.
-		return text.Normalize(it.Artist()) + "\x00" + text.Normalize(it.Title()) + "\x00" + strconv.Itoa(int(it.Length.Seconds())/3)
+	items, err := a.db.Items()
+	if err != nil {
+		return err
 	}
-	groups := map[string][]*library.Item{}
-	var order []string
-	for _, it := range query.Filter(q, items) {
-		if it.Error != "" || it.Title() == "" {
-			continue
-		}
-		k := keyOf(it)
-		if groups[k] == nil {
-			order = append(order, k)
-		}
-		groups[k] = append(groups[k], it)
-	}
-	for _, k := range order {
-		if g := groups[k]; len(g) > 1 {
-			fmt.Printf("%s - %s\n", g[0].Artist(), g[0].Title())
-			for _, it := range g {
-				fmt.Printf("  %s  [%s %dkbps]\n", it.Path, it.Format, it.Bitrate)
-			}
+	dupes := findDuplicateItems(query.Filter(q, items), *keys)
+	for _, g := range dupes {
+		fmt.Printf("%s - %s\n", g[0].Artist(), g[0].Title())
+		for _, it := range g {
+			fmt.Printf("  %s  [%s %dkbps]\n", it.Path, it.Format, it.Bitrate)
 		}
 	}
 	return nil
+}
+
+// findDuplicateItems groups duplicate tracks. In default mode it matches by
+// MusicBrainz track ID when present, else by normalized (artist, title) with
+// lengths clustered within 3 seconds (avoiding fixed bucket boundary misses).
+func findDuplicateItems(items []*library.Item, customKeys string) [][]*library.Item {
+	if customKeys != "" {
+		fields := strings.Split(customKeys, ",")
+		for i := range fields {
+			fields[i] = strings.TrimSpace(fields[i])
+		}
+		groups := map[string][]*library.Item{}
+		var order []string
+		for _, it := range items {
+			if it.Error != "" {
+				continue
+			}
+			parts := make([]string, len(fields))
+			for i, f := range fields {
+				parts[i] = text.Normalize(it.Field(f))
+			}
+			k := strings.Join(parts, "\x00")
+			if groups[k] == nil {
+				order = append(order, k)
+			}
+			groups[k] = append(groups[k], it)
+		}
+		var out [][]*library.Item
+		for _, k := range order {
+			if len(groups[k]) > 1 {
+				out = append(out, groups[k])
+			}
+		}
+		return out
+	}
+
+	mbGroups := map[string][]*library.Item{}
+	nameGroups := map[string][]*library.Item{}
+	var order []string
+	seenOrder := map[string]bool{}
+	for _, it := range items {
+		if it.Error != "" || it.Title() == "" {
+			continue
+		}
+		if id := it.Field("mb_trackid"); id != "" {
+			k := "mb:" + id
+			if !seenOrder[k] {
+				seenOrder[k] = true
+				order = append(order, k)
+			}
+			mbGroups[k] = append(mbGroups[k], it)
+			continue
+		}
+		k := "nt:" + text.Normalize(it.Artist()) + "\x00" + text.Normalize(it.Title())
+		if !seenOrder[k] {
+			seenOrder[k] = true
+			order = append(order, k)
+		}
+		nameGroups[k] = append(nameGroups[k], it)
+	}
+
+	const lengthTolerance = 3 * time.Second
+	var out [][]*library.Item
+	for _, k := range order {
+		if g, ok := mbGroups[k]; ok {
+			if len(g) > 1 {
+				out = append(out, g)
+			}
+			continue
+		}
+		g := slices.Clone(nameGroups[k])
+		if len(g) < 2 {
+			continue
+		}
+		slices.SortStableFunc(g, func(a, b *library.Item) int { return cmp.Compare(a.Length, b.Length) })
+		cluster := []*library.Item{g[0]}
+		for _, it := range g[1:] {
+			if it.Length-cluster[len(cluster)-1].Length <= lengthTolerance {
+				cluster = append(cluster, it)
+			} else {
+				if len(cluster) > 1 {
+					out = append(out, cluster)
+				}
+				cluster = []*library.Item{it}
+			}
+		}
+		if len(cluster) > 1 {
+			out = append(out, cluster)
+		}
+	}
+	return out
 }

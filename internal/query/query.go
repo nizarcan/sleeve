@@ -1,13 +1,14 @@
 // Package query implements beets-style queries:
 //
-//	word            substring of any default field
-//	field:value     case-insensitive substring
-//	field:=value    case-insensitive equality ("field:=" matches empty)
+//	word            accent- and case-insensitive substring of any default field
+//	field:value     accent- and case-insensitive substring
+//	field:=value    accent- and case-insensitive equality ("field:=" matches empty)
 //	field::regex    regular expression
 //	field:1990..1999, field:..3, field:300..   numeric range
 //	^term, -term    negation
+//	clause1 , clause2   OR between ANDed clauses
 //
-// Terms are ANDed.
+// Terms within a clause are ANDed; clauses separated by "," are ORed.
 package query
 
 import (
@@ -15,6 +16,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/nizarcan/sleeve/internal/text"
 )
 
 type Getter interface{ Field(string) string }
@@ -26,14 +29,25 @@ type term struct {
 }
 
 type Query struct {
-	terms    []term
+	clauses  [][]term
 	defaults []string
 }
 
 func Parse(args []string, defaults ...string) (*Query, error) {
 	q := &Query{defaults: defaults}
+	var cur []term
+	flush := func() {
+		if len(cur) > 0 {
+			q.clauses = append(q.clauses, cur)
+			cur = nil
+		}
+	}
 	for _, raw := range args {
 		if raw == "" {
+			continue
+		}
+		if raw == "," {
+			flush()
 			continue
 		}
 		t := term{}
@@ -51,8 +65,9 @@ func Parse(args []string, defaults ...string) (*Query, error) {
 			return nil, fmt.Errorf("%s: %w", raw, err)
 		}
 		t.match = m
-		q.terms = append(q.terms, t)
+		cur = append(cur, t)
 	}
+	flush()
 	return q, nil
 }
 
@@ -69,8 +84,8 @@ func matcher(val string) (func(string) bool, error) {
 		}
 		return re.MatchString, nil
 	case strings.HasPrefix(val, "="):
-		want := strings.ToLower(val[1:])
-		return func(s string) bool { return strings.ToLower(s) == want }, nil
+		want := text.Fold(val[1:])
+		return func(s string) bool { return text.Fold(s) == want }, nil
 	}
 	if lo, hi, ok := strings.Cut(val, ".."); ok {
 		l, lerr := parseBound(lo)
@@ -85,8 +100,8 @@ func matcher(val string) (func(string) bool, error) {
 			}, nil
 		}
 	}
-	want := strings.ToLower(val)
-	return func(s string) bool { return strings.Contains(strings.ToLower(s), want) }, nil
+	want := text.Fold(val)
+	return func(s string) bool { return strings.Contains(text.Fold(s), want) }, nil
 }
 
 func parseBound(s string) (float64, error) {
@@ -96,13 +111,22 @@ func parseBound(s string) (float64, error) {
 	return strconv.ParseFloat(s, 64)
 }
 
-func (q *Query) Empty() bool { return q == nil || len(q.terms) == 0 }
+func (q *Query) Empty() bool { return q == nil || len(q.clauses) == 0 }
 
 func (q *Query) Match(g Getter) bool {
-	if q == nil {
+	if q.Empty() {
 		return true
 	}
-	for _, t := range q.terms {
+	for _, clause := range q.clauses {
+		if q.matchClause(clause, g) {
+			return true
+		}
+	}
+	return false
+}
+
+func (q *Query) matchClause(terms []term, g Getter) bool {
+	for _, t := range terms {
 		var ok bool
 		if t.field == "" {
 			for _, f := range q.defaults {
