@@ -3,13 +3,16 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 IMAGE ?= ghcr.io/nizarcan/sleeve
 
-.PHONY: build test lint dist image clean
+.PHONY: build test cover lint dist image clean
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/sleeve .
 
 test:
-	go test -race ./...
+	go test -race -count=1 ./...
+
+cover:
+	go test -race -cover ./...
 
 lint:
 	@test -z "$$(gofmt -l .)" || (gofmt -l . && echo "run gofmt -w ." && exit 1)
