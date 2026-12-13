@@ -7,14 +7,17 @@
 package tidy
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/nizarcan/sleeve/internal/config"
 	"github.com/nizarcan/sleeve/internal/library"
 	"github.com/nizarcan/sleeve/internal/text"
 )
@@ -80,10 +83,7 @@ func Clean(name string) string {
 }
 
 var (
-	audioExt = map[string]bool{".flac": true, ".mp3": true, ".m4a": true, ".mp4": true, ".m4b": true, ".aac": true,
-		".alac": true, ".ogg": true, ".oga": true, ".opus": true, ".wav": true, ".aif": true, ".aiff": true,
-		".wma": true, ".ape": true, ".wv": true, ".mpc": true, ".dsf": true, ".dff": true}
-	imageExt = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".webp": true, ".gif": true}
+	defaultAudioExt = config.Default().Scan.AudioExtSet()
 	// Files that move with a release; everything else is left for Lean.
 	carryExt   = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".webp": true, ".cue": true}
 	groupRe    = regexp.MustCompile(`[(\[{]([^()\[\]{}]+)[)\]}]`)
@@ -93,30 +93,10 @@ var (
 
 func ext(p string) string { return strings.ToLower(path.Ext(p)) }
 
-// AlbumArtist picks the folder artist like Navidrome: the first album artist
-// (ALBUMARTISTS, else ALBUMARTIST split on " feat. ", " / ", ...), "Various
-// Artists" for compilations, else the first track artist.
+// AlbumArtist picks the folder artist like Navidrome, falling back to
+// "[Unknown Artist]" when no artist tags exist.
 func AlbumArtist(it *library.Item) string {
-	pick := func(multi, single string) string {
-		for _, v := range it.Tags[multi] {
-			if v = strings.TrimSpace(v); v != "" {
-				return v
-			}
-		}
-		for _, v := range it.Tags[single] {
-			if v = library.FirstArtist(v); v != "" {
-				return v
-			}
-		}
-		return ""
-	}
-	if a := pick("ALBUMARTISTS", "ALBUMARTIST"); a != "" {
-		return a
-	}
-	if c := it.Tag("COMPILATION"); c == "1" || strings.EqualFold(c, "true") {
-		return "Various Artists"
-	}
-	if a := pick("ARTISTS", "ARTIST"); a != "" {
+	if a := it.AlbumArtist(); a != "" {
 		return a
 	}
 	return "[Unknown Artist]"
@@ -126,9 +106,10 @@ func AlbumArtist(it *library.Item) string {
 // ("Deluxe", "Remastered 2011") and drops rip details.
 func edition(source, album string) string {
 	var keep []string
+	lowerAlbum := strings.ToLower(album)
 	for _, m := range groupRe.FindAllStringSubmatch(path.Base(source), -1) {
 		g := strings.TrimSpace(m[1])
-		if !notEdition.MatchString(g) && !strings.Contains(strings.ToLower(album), strings.ToLower(g)) {
+		if !notEdition.MatchString(g) && !strings.Contains(lowerAlbum, strings.ToLower(g)) {
 			keep = append(keep, "("+g+")")
 		}
 	}
@@ -144,16 +125,35 @@ func formatTag(tracks []*library.Item) string {
 	return "[" + s + "]"
 }
 
-type candidate struct {
-	source string
-	main   []*library.Item
+type BuildOptions struct {
+	Disc      *regexp.Regexp
+	AudioExts map[string]bool // nil uses config.Default().Scan.AudioExtSet()
 }
 
-// Build plans renames for every release. files lists every library file
+type candidate struct {
+	source     string
+	main       []*library.Item
+	ed         string
+	hasEdition bool
+}
+
+// Build plans renames for every release using default audio extensions.
+func Build(items []*library.Item, files []string, disc *regexp.Regexp) *Plan {
+	return BuildWith(items, files, BuildOptions{Disc: disc})
+}
+
+// BuildWith plans renames for every release. files lists every library file
 // (relative, slash-separated). A release is one source folder with disc
 // subfolders folded in; releases claiming the same target folder get an
-// edition, format or counter suffix.
-func Build(items []*library.Item, files []string, disc *regexp.Regexp) *Plan {
+// edition, format or counter suffix. Folders holding multiple distinct albums
+// are skipped with a "mixed_folder" note rather than merged.
+func BuildWith(items []*library.Item, files []string, opt BuildOptions) *Plan {
+	audioExt := opt.AudioExts
+	if len(audioExt) == 0 {
+		audioExt = defaultAudioExt
+	}
+	disc := opt.Disc
+
 	p := &Plan{}
 	// Names come from repaired tag text; the tag itself is never changed.
 	garbled := map[string]bool{}
@@ -164,10 +164,6 @@ func Build(items []*library.Item, files []string, disc *regexp.Regexp) *Plan {
 			p.Notes = append(p.Notes, Note{"garbled_tag", it.Path})
 		}
 		return r
-	}
-	fileSet := make(map[string]bool, len(files))
-	for _, f := range files {
-		fileSet[f] = true
 	}
 
 	var tagged []*library.Item
@@ -193,33 +189,70 @@ func Build(items []*library.Item, files []string, disc *regexp.Regexp) *Plan {
 		}
 		albumDirs[k][library.AlbumDir(it.Path, disc)] = true
 	}
+
 	// A track in a subfolder of another folder holding its album (a stray
-	// track under Artwork/) belongs to that parent release.
+	// track under Artwork/) belongs to the shallowest enclosing parent release.
 	releases := map[string]map[string][]*library.Item{}
 	for _, it := range tagged {
-		rel := library.AlbumDir(it.Path, disc)
-		for d := range albumDirs[key(it)] {
-			if strings.HasPrefix(rel, d+"/") && (len(d) < len(rel)) {
-				rel = d
+		k := key(it)
+		orig := library.AlbumDir(it.Path, disc)
+		best := orig
+		for d := range albumDirs[k] {
+			if strings.HasPrefix(orig, d+"/") && len(d) < len(best) {
+				best = d
 			}
 		}
-		if releases[rel] == nil {
-			releases[rel] = map[string][]*library.Item{}
+		if releases[best] == nil {
+			releases[best] = map[string][]*library.Item{}
 		}
-		releases[rel][key(it)] = append(releases[rel][key(it)], it)
+		releases[best][k] = append(releases[best][k], it)
 	}
-	sources := make([]string, 0, len(releases))
-	for rel := range releases {
-		sources = append(sources, rel)
-	}
-	sort.Strings(sources)
 
-	wanted := map[[2]string][]candidate{}
-	var bases [][2]string
+	// Drop folders containing multiple distinct albums rather than silently
+	// merging unrelated albums into one folder.
+	allSources := slices.Sorted(maps.Keys(releases))
+	var sources []string
+	liveReleases := make(map[string]bool, len(allSources))
+	for _, rel := range allSources {
+		if len(releases[rel]) > 1 {
+			p.Notes = append(p.Notes, Note{"mixed_folder", rel})
+			continue
+		}
+		sources = append(sources, rel)
+		liveReleases[rel] = true
+	}
+
+	// Bucket all files to their nearest enclosing release in O(F * depth),
+	// eliminating O(S * F) scans and automatically handling nested releases.
+	filesByRel := make(map[string][]string, len(sources))
+	lrcByStem := make(map[string]string, len(files)/4)
+	for _, f := range files {
+		if ext(f) == ".lrc" {
+			stem := strings.TrimSuffix(f, path.Ext(f))
+			if _, exists := lrcByStem[stem]; !exists {
+				lrcByStem[stem] = f
+			}
+		}
+		for d := path.Dir(f); ; d = path.Dir(d) {
+			if liveReleases[d] {
+				filesByRel[d] = append(filesByRel[d], f)
+				break
+			}
+			if d == "." || d == "/" || d == "" {
+				break
+			}
+		}
+	}
+
+	type baseKey struct{ artistLower, folderLower string }
+	type baseCanon struct{ artist, folder string }
+	wanted := map[baseKey][]candidate{}
+	canon := map[baseKey]baseCanon{}
+	var bases []baseKey
 	for _, rel := range sources {
 		var main []*library.Item
 		year := 0
-		for _, k := range sortedKeys(releases[rel]) {
+		for _, k := range slices.Sorted(maps.Keys(releases[rel])) {
 			tracks := releases[rel][k]
 			if len(tracks) > len(main) {
 				main = tracks
@@ -233,52 +266,64 @@ func Build(items []*library.Item, files []string, disc *regexp.Regexp) *Plan {
 		if year > 0 {
 			folder = fmt.Sprintf("%s (%d)", album, year)
 		}
-		base := [2]string{Clean(name(AlbumArtist(main[0]), main[0])), Clean(folder)}
-		if wanted[base] == nil {
-			bases = append(bases, base)
+		cleanArtist := Clean(name(AlbumArtist(main[0]), main[0]))
+		cleanFolder := Clean(folder)
+		bk := baseKey{strings.ToLower(cleanArtist), strings.ToLower(cleanFolder)}
+		if wanted[bk] == nil {
+			bases = append(bases, bk)
+			canon[bk] = baseCanon{cleanArtist, cleanFolder}
 		}
-		wanted[base] = append(wanted[base], candidate{rel, main})
+		ed := edition(rel, main[0].Album())
+		wanted[bk] = append(wanted[bk], candidate{source: rel, main: main, ed: ed, hasEdition: ed != ""})
 	}
-	dest := map[string]string{}
-	for _, base := range bases {
-		cs := wanted[base]
-		sort.SliceStable(cs, func(i, j int) bool {
-			ei, ej := edition(cs[i].source, cs[i].main[0].Album()) != "", edition(cs[j].source, cs[j].main[0].Album()) != ""
-			if ei != ej {
-				return !ei
+
+	dest := make(map[string]string, len(sources))
+	for _, bk := range bases {
+		cs := wanted[bk]
+		slices.SortStableFunc(cs, func(a, b candidate) int {
+			if a.hasEdition != b.hasEdition {
+				if !a.hasEdition {
+					return -1
+				}
+				return 1
 			}
-			if len(cs[i].main) != len(cs[j].main) {
-				return len(cs[i].main) > len(cs[j].main)
+			if c := cmp.Compare(len(b.main), len(a.main)); c != 0 {
+				return c
 			}
-			return cs[i].source < cs[j].source
+			return cmp.Compare(a.source, b.source)
 		})
-		artist, folder := base[0], base[1]
+		artist, folder := canon[bk].artist, canon[bk].folder
 		used := map[string]bool{}
 		for i, c := range cs {
-			name := folder
+			dirName := folder
 			if i > 0 {
-				name = ""
-				for _, extra := range []string{edition(c.source, c.main[0].Album()), formatTag(c.main)} {
-					if extra != "" && !used[Clean(folder+" "+extra)] {
-						name = Clean(folder + " " + extra)
+				dirName = ""
+				for _, extra := range []string{c.ed, formatTag(c.main)} {
+					if extra == "" {
+						continue
+					}
+					candName := Clean(folder + " " + extra)
+					if !used[strings.ToLower(candName)] {
+						dirName = candName
 						break
 					}
 				}
-				for n := 2; name == ""; n++ {
-					if !used[fmt.Sprintf("%s [%d]", folder, n)] {
-						name = fmt.Sprintf("%s [%d]", folder, n)
+				for n := 2; dirName == ""; n++ {
+					candName := fmt.Sprintf("%s [%d]", folder, n)
+					if !used[strings.ToLower(candName)] {
+						dirName = candName
 					}
 				}
 			}
-			used[name] = true
-			dest[c.source] = artist + "/" + name
+			used[strings.ToLower(dirName)] = true
+			dest[c.source] = artist + "/" + dirName
 		}
 	}
 
 	for _, rel := range sources {
 		var tracks []*library.Item
 		albums := map[string]bool{}
-		for _, k := range sortedKeys(releases[rel]) {
+		for _, k := range slices.Sorted(maps.Keys(releases[rel])) {
 			for _, t := range releases[rel][k] {
 				tracks = append(tracks, t)
 				albums[t.Album()] = true
@@ -290,7 +335,19 @@ func Build(items []*library.Item, files []string, disc *regexp.Regexp) *Plan {
 			discs[max(d, 1)] = true
 		}
 		multi := len(discs) > 1
-		stem := func(t *library.Item) string {
+
+		// Precompute sort keys once per track instead of running regexes inside
+		// O(N log N) comparisons.
+		type trackEntry struct {
+			item       *library.Item
+			disc       int
+			track      int
+			stem       string
+			holdsPlain bool
+		}
+		entries := make([]trackEntry, len(tracks))
+		for i, t := range tracks {
+			d, _ := t.Disc()
 			n, _ := t.Track()
 			title := name(t.Title(), t)
 			if title == "" {
@@ -300,40 +357,37 @@ func Build(items []*library.Item, files []string, disc *regexp.Regexp) *Plan {
 			if n > 0 {
 				s = fmt.Sprintf("%02d - %s", n, s)
 				if multi {
-					d, _ := t.Disc()
 					s = fmt.Sprintf("%d-%s", max(d, 1), s)
 				}
 			}
-			return s
+			curStem := strings.TrimSuffix(path.Base(t.Path), path.Ext(t.Path))
+			entries[i] = trackEntry{item: t, disc: d, track: n, stem: s, holdsPlain: curStem == s}
 		}
 		// A track already holding its plain name keeps it and IDs break ties,
 		// so reruns never plan a swap.
-		sort.SliceStable(tracks, func(i, j int) bool {
-			a, b := tracks[i], tracks[j]
-			da, _ := a.Disc()
-			db, _ := b.Disc()
-			if da != db {
-				return da < db
+		slices.SortStableFunc(entries, func(a, b trackEntry) int {
+			if c := cmp.Compare(a.disc, b.disc); c != 0 {
+				return c
 			}
-			na, _ := a.Track()
-			nb, _ := b.Track()
-			if na != nb {
-				return na < nb
+			if c := cmp.Compare(a.track, b.track); c != 0 {
+				return c
 			}
-			ha := strings.TrimSuffix(path.Base(a.Path), path.Ext(a.Path)) == stem(a)
-			hb := strings.TrimSuffix(path.Base(b.Path), path.Ext(b.Path)) == stem(b)
-			if ha != hb {
-				return ha
+			if a.holdsPlain != b.holdsPlain {
+				if a.holdsPlain {
+					return -1
+				}
+				return 1
 			}
-			return a.ID < b.ID
+			return cmp.Compare(a.item.ID, b.item.ID)
 		})
 
 		d := dest[rel]
 		names := map[string]bool{}
 		var moves []Move
 		claimed := map[string]bool{}
-		for _, t := range tracks {
-			base := stem(t)
+		for _, e := range entries {
+			t := e.item
+			base := e.stem
 			s := base
 			for n := 2; names[strings.ToLower(s)]; n++ {
 				s = fmt.Sprintf("%s (%d)", base, n)
@@ -341,19 +395,13 @@ func Build(items []*library.Item, files []string, disc *regexp.Regexp) *Plan {
 			names[strings.ToLower(s)] = true
 			moves = append(moves, Move{t.Path, d + "/" + s + ext(t.Path)})
 			claimed[t.Path] = true
-			if lrc := strings.TrimSuffix(t.Path, path.Ext(t.Path)) + ".lrc"; fileSet[lrc] {
+			if lrc, ok := lrcByStem[strings.TrimSuffix(t.Path, path.Ext(t.Path))]; ok {
 				moves = append(moves, Move{lrc, d + "/" + s + ".lrc"})
 				claimed[lrc] = true
 			}
 		}
-		var nested []string
-		for _, other := range sources {
-			if other != rel && strings.HasPrefix(other, rel+"/") {
-				nested = append(nested, other)
-			}
-		}
-		for _, f := range files {
-			if !strings.HasPrefix(f, rel+"/") || claimed[f] || hasPrefixDir(f, nested) {
+		for _, f := range filesByRel[rel] {
+			if claimed[f] {
 				continue
 			}
 			switch e := ext(f); {
@@ -370,26 +418,17 @@ func Build(items []*library.Item, files []string, disc *regexp.Regexp) *Plan {
 			}
 		}
 		if len(kept) > 0 {
-			p.Releases = append(p.Releases, Release{Source: rel, Dest: d, Albums: sortedKeys(albums), Moves: kept})
+			p.Releases = append(p.Releases, Release{
+				Source: rel,
+				Dest:   d,
+				Albums: slices.Sorted(maps.Keys(albums)),
+				Moves:  kept,
+			})
 		}
 	}
 	return p
 }
 
-func hasPrefixDir(f string, dirs []string) bool {
-	for _, d := range dirs {
-		if strings.HasPrefix(f, d+"/") {
-			return true
-		}
-	}
-	return false
-}
-
 func sortedKeys[V any](m map[string]V) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(m))
 }

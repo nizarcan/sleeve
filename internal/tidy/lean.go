@@ -1,18 +1,24 @@
 package tidy
 
 import (
+	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/nizarcan/sleeve/internal/config"
 )
 
 type Rename struct{ From, To string }
@@ -35,11 +41,15 @@ func (l *LeanPlan) Summary() string {
 		}
 		byExt[e]++
 	}
-	keys := sortedKeys(byExt)
-	sort.SliceStable(keys, func(i, j int) bool { return byExt[keys[i]] > byExt[keys[j]] })
-	var parts []string
-	for _, k := range keys {
-		parts = append(parts, fmt.Sprintf("%s=%d", k, byExt[k]))
+	keys := slices.SortedFunc(maps.Keys(byExt), func(a, b string) int {
+		if c := cmp.Compare(byExt[b], byExt[a]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = fmt.Sprintf("%s=%d", k, byExt[k])
 	}
 	return fmt.Sprintf("delete=%d (%s) cover_renames=%d albums=%d without_cover=%d unsplit_rips=%d busy=%d",
 		len(l.Delete), strings.Join(parts, " "), len(l.Renames), l.Albums, len(l.NoCover), len(l.Rips), len(l.Busy))
@@ -69,13 +79,6 @@ type file struct {
 	mtime time.Time
 }
 
-// File is a library file with its size and modification time.
-type File struct {
-	Rel   string
-	Size  int64
-	Mtime time.Time
-}
-
 // Snapshot is one walk of the library: its files, plus the folders that
 // changed within the settle window and are therefore still being written.
 type Snapshot struct {
@@ -92,35 +95,53 @@ func Take(root string, ignore []string, settle time.Duration, ours map[string]ti
 	cutoff := time.Now().Add(-settle)
 	busy := map[string]bool{}
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || p == root {
-			return err
+		if err != nil {
+			slog.Warn("tidy walk", "path", p, "err", err)
+			if d != nil && d.IsDir() && p != root {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if p == root {
+			return nil
 		}
 		name := d.Name()
 		skip := strings.HasPrefix(name, ".")
-		for _, g := range ignore {
-			if ok, _ := path.Match(g, name); ok {
-				skip = true
+		if !skip {
+			for _, g := range ignore {
+				if ok, _ := path.Match(g, name); ok {
+					skip = true
+					break
+				}
 			}
 		}
 		if skip {
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
-		info, err := d.Info()
+		var info fs.FileInfo
+		if d.Type()&fs.ModeSymlink != 0 {
+			info, err = os.Stat(p)
+		} else {
+			info, err = d.Info()
+		}
 		if err != nil {
 			return nil
 		}
-		rel, _ := filepath.Rel(root, p)
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return nil
+		}
 		rel = filepath.ToSlash(rel)
 		recent := settle > 0 && info.ModTime().After(cutoff)
 		switch {
-		case d.IsDir():
+		case info.IsDir():
 			if t, ok := ours[rel]; recent && !(ok && t.Equal(info.ModTime())) {
 				busy[rel] = true
 			}
-		case d.Type().IsRegular():
+		case info.Mode().IsRegular():
 			s.files = append(s.files, file{rel, info.Size(), info.ModTime()})
 			if recent {
 				busy[path.Dir(rel)] = true
@@ -128,19 +149,25 @@ func Take(root string, ignore []string, settle time.Duration, ours map[string]ti
 		}
 		return nil
 	})
-	sort.Slice(s.files, func(i, j int) bool { return s.files[i].rel < s.files[j].rel })
+	slices.SortFunc(s.files, func(a, b file) int { return cmp.Compare(a.rel, b.rel) })
 	s.busy = sortedKeys(busy)
 	return s, err
 }
 
-// Busy reports whether dir or anything below it is still changing.
+// Busy reports whether dir or anything below it is still changing, in O(log B).
 func (s *Snapshot) Busy(dir string) bool {
-	for _, b := range s.busy {
-		if dir == "." || b == dir || strings.HasPrefix(b, dir+"/") {
-			return true
-		}
+	if len(s.busy) == 0 {
+		return false
 	}
-	return false
+	if dir == "." {
+		return true
+	}
+	if _, ok := slices.BinarySearch(s.busy, dir); ok {
+		return true
+	}
+	prefix := dir + "/"
+	i, _ := slices.BinarySearch(s.busy, prefix)
+	return i < len(s.busy) && strings.HasPrefix(s.busy[i], prefix)
 }
 
 // Touched lists the folders a plan's moves change, with their parents.
@@ -204,15 +231,6 @@ func (s *Snapshot) Paths() []string {
 	return out
 }
 
-// Files lists the files with size and modification time.
-func (s *Snapshot) Files() []File {
-	out := make([]File, len(s.files))
-	for i, f := range s.files {
-		out[i] = File{f.rel, f.size, f.mtime}
-	}
-	return out
-}
-
 // Settled drops releases whose source or destination is still changing and
 // returns how many were held back.
 func (p *Plan) Settled(s *Snapshot) (*Plan, int) {
@@ -228,11 +246,30 @@ func (p *Plan) Settled(s *Snapshot) (*Plan, int) {
 	return out, waiting
 }
 
+type LeanOptions struct {
+	Keep          []string
+	AudioExts     map[string]bool // nil uses config.Default().Scan.AudioExtSet()
+	CoverFilename string          // empty defaults to "cover.jpg"
+}
+
 // PlanLean keeps audio, .lrc files matching a track, and one cover per album
-// folder (renamed to cover.<ext>); everything else is deleted. keep globs
-// (matched against the relative path and the base name) protect files.
-// Albums still being written (busy in the snapshot) are left alone.
+// folder (renamed to cover.<ext>); everything else is deleted.
 func PlanLean(root string, snap *Snapshot, keep []string) *LeanPlan {
+	return PlanLeanWith(root, snap, LeanOptions{Keep: keep})
+}
+
+// PlanLeanWith is like PlanLean with explicit audio extensions and target cover filename.
+func PlanLeanWith(root string, snap *Snapshot, opt LeanOptions) *LeanPlan {
+	audioExt := opt.AudioExts
+	if len(audioExt) == 0 {
+		audioExt = defaultAudioExt
+	}
+	coverFilename := opt.CoverFilename
+	if coverFilename == "" {
+		coverFilename = "cover.jpg"
+	}
+	coverStem := strings.ToLower(strings.TrimSuffix(coverFilename, path.Ext(coverFilename)))
+
 	files := snap.files
 	lp := &LeanPlan{}
 
@@ -253,13 +290,20 @@ func PlanLean(root string, snap *Snapshot, keep []string) *LeanPlan {
 		}
 	}
 	lp.Rips = sortedKeys(rips)
+
+	// Walk parent directories instead of scanning all rips for every file (O(depth)).
 	inRip := func(rel string) bool {
-		for r := range rips {
-			if rel == r || strings.HasPrefix(rel, r+"/") {
+		if len(rips) == 0 {
+			return false
+		}
+		for d := path.Dir(rel); ; d = path.Dir(d) {
+			if rips[d] {
 				return true
 			}
+			if d == "." || d == "/" || d == "" {
+				return false
+			}
 		}
-		return false
 	}
 	var live []file
 	for _, f := range files {
@@ -279,17 +323,52 @@ func PlanLean(root string, snap *Snapshot, keep []string) *LeanPlan {
 		}
 	}
 	lp.Albums = len(stems)
-	// A file belongs to its nearest album folder; files outside any album
-	// to their own folder. Busy units are left for a later run.
+
+	// A file belongs to its nearest enclosing album folder; files outside any
+	// album belong to their own folder.
 	unit := func(rel string) string {
 		d := path.Dir(rel)
 		for x := d; ; x = path.Dir(x) {
 			if stems[x] != nil {
 				return x
 			}
-			if x == "." {
+			if x == "." || x == "/" || x == "" {
 				return d
 			}
+		}
+	}
+
+	// Pre-bucket cover candidates by nearest enclosing album in one O(F * depth)
+	// pass (eliminating O(A * F) and preventing parent albums from stealing
+	// covers inside nested sub-albums).
+	type cand struct {
+		sub, notPreferred bool
+		rank              int
+		size              int64
+		rel               string
+	}
+	candsByAlbum := make(map[string][]cand, len(stems))
+	for _, f := range live {
+		if !config.IsImageExt(ext(f.rel)) {
+			continue
+		}
+		album := unit(f.rel)
+		if stems[album] == nil {
+			continue
+		}
+		base := path.Base(f.rel)
+		r := CoverRank(base)
+		if r < 0 && strings.EqualFold(strings.TrimSuffix(base, path.Ext(base)), coverStem) {
+			r = 0
+		}
+		if r >= 0 {
+			candsByAlbum[album] = append(candsByAlbum[album], cand{
+				sub:          path.Dir(f.rel) != album,
+				notPreferred: base != coverFilename,
+				rank:         r,
+				size:         f.size,
+				rel:          f.rel,
+			})
 		}
 	}
 
@@ -299,56 +378,41 @@ func PlanLean(root string, snap *Snapshot, keep []string) *LeanPlan {
 			lp.Busy = append(lp.Busy, album)
 			continue
 		}
-		type cand struct {
-			sub, notCoverJPG bool
-			rank             int
-			size             int64
-			rel              string
-		}
-		var cs []cand
-		for _, f := range live {
-			if !imageExt[ext(f.rel)] {
-				continue
-			}
-			d := path.Dir(f.rel)
-			inAlbum := d == album || album == "." && d != "." && stems[d] == nil ||
-				album != "." && strings.HasPrefix(f.rel, album+"/") && stems[d] == nil
-			if !inAlbum {
-				continue
-			}
-			if r := CoverRank(path.Base(f.rel)); r >= 0 {
-				cs = append(cs, cand{d != album, path.Base(f.rel) != "cover.jpg", r, f.size, f.rel})
-			}
-		}
+		cs := candsByAlbum[album]
 		if len(cs) == 0 {
 			lp.NoCover = append(lp.NoCover, album)
 			continue
 		}
-		sort.Slice(cs, func(i, j int) bool {
-			a, b := cs[i], cs[j]
+		slices.SortFunc(cs, func(a, b cand) int {
 			if a.sub != b.sub {
-				return !a.sub
+				if !a.sub {
+					return -1
+				}
+				return 1
 			}
-			if a.rank != b.rank {
-				return a.rank < b.rank
+			if c := cmp.Compare(a.rank, b.rank); c != 0 {
+				return c
 			}
-			if a.notCoverJPG != b.notCoverJPG {
-				return !a.notCoverJPG
+			if a.notPreferred != b.notPreferred {
+				if !a.notPreferred {
+					return -1
+				}
+				return 1
 			}
-			if a.size != b.size {
-				return a.size > b.size
+			if c := cmp.Compare(b.size, a.size); c != 0 {
+				return c
 			}
-			return a.rel < b.rel
+			return cmp.Compare(a.rel, b.rel)
 		})
 		best := cs[0].rel
 		covers[best] = true
-		if target := path.Join(album, "cover"+ext(best)); target != best {
+		if target := path.Join(album, coverStem+ext(best)); target != best {
 			lp.Renames = append(lp.Renames, Rename{best, target})
 		}
 	}
 
 	kept := func(rel string) bool {
-		for _, g := range keep {
+		for _, g := range opt.Keep {
 			if ok, _ := path.Match(g, rel); ok {
 				return true
 			}
@@ -361,15 +425,16 @@ func PlanLean(root string, snap *Snapshot, keep []string) *LeanPlan {
 	for _, f := range live {
 		d := path.Dir(f.rel)
 		e := ext(f.rel)
-		if snap.Busy(unit(f.rel)) {
+		if audioExt[e] || covers[f.rel] {
 			continue
 		}
-		switch {
-		case audioExt[e], covers[f.rel], kept(f.rel):
-		case e == ".lrc" && stems[d][strings.TrimSuffix(path.Base(f.rel), path.Ext(f.rel))]:
-		default:
-			lp.Delete = append(lp.Delete, f.rel)
+		if e == ".lrc" && stems[d][strings.TrimSuffix(path.Base(f.rel), path.Ext(f.rel))] {
+			continue
 		}
+		if kept(f.rel) || snap.Busy(unit(f.rel)) {
+			continue
+		}
+		lp.Delete = append(lp.Delete, f.rel)
 	}
 	return lp
 }
@@ -384,17 +449,33 @@ func ApplyLean(root string, lp *LeanPlan, undo io.Writer) error {
 		}
 		dirs[path.Dir(f)] = true
 	}
+	var bw *bufio.Writer
+	var enc *json.Encoder
+	if undo != nil {
+		bw = bufio.NewWriter(undo)
+		enc = json.NewEncoder(bw)
+	}
 	for _, r := range lp.Renames {
 		// A case variant in the way (Cover.jpg vs cover.jpg) was deleted above.
 		if err := rename(root, r.From, r.To); err != nil {
 			return err
 		}
-		if undo != nil {
-			if err := json.NewEncoder(undo).Encode(Move{r.From, r.To}); err != nil {
+		if enc != nil {
+			if err := enc.Encode(Move{r.From, r.To}); err != nil {
 				return err
 			}
 		}
 		dirs[path.Dir(r.From)] = true
+	}
+	if bw != nil {
+		if err := bw.Flush(); err != nil {
+			return err
+		}
+		if f, ok := undo.(interface{ Sync() error }); ok {
+			if err := f.Sync(); err != nil {
+				return err
+			}
+		}
 	}
 	PruneEmpty(root, dirs)
 	return nil

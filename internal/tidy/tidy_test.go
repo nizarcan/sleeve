@@ -301,9 +301,8 @@ func TestSettle(t *testing.T) {
 	}
 
 	// A folder whose change was ours is not busy; a later change by someone else is.
-	info, _ := os.Stat(filepath.Join(root, "Copying/Album"))
 	os.Remove(filepath.Join(root, "Copying/Album/info.nfo"))
-	info, _ = os.Stat(filepath.Join(root, "Copying/Album"))
+	info, _ := os.Stat(filepath.Join(root, "Copying/Album"))
 	old := time.Now().Add(-time.Hour)
 	for _, f := range []string{"Copying/Album/cover.jpg", "Copying/Album/01.flac"} {
 		os.Chtimes(filepath.Join(root, f), old, old)
@@ -315,5 +314,119 @@ func TestSettle(t *testing.T) {
 	write(t, root, map[string]string{"Copying/Album/02.flac": "b"})
 	if s, _ := Take(root, nil, time.Minute, ours); !s.Busy("Copying/Album") {
 		t.Error("a new file after our change was not seen")
+	}
+}
+
+func TestBuildSkipsMixedFolderAndHandlesCaseCollisions(t *testing.T) {
+	items := []*library.Item{
+		item(1, "Inbox/a.flac", tags{"ALBUMARTIST": "Artist A", "ALBUM": "Album One", "TITLE": "One", "TRACKNUMBER": "1"}),
+		item(2, "Inbox/b.flac", tags{"ALBUMARTIST": "Artist B", "ALBUM": "Album Two", "TITLE": "Two", "TRACKNUMBER": "1"}),
+		item(3, "Src1/01.flac", tags{"ALBUMARTIST": "Band", "ALBUM": "Record", "DATE": "2020", "TITLE": "Song", "TRACKNUMBER": "1"}),
+		item(4, "Src2/01.flac", tags{"ALBUMARTIST": "band", "ALBUM": "record", "DATE": "2020", "TITLE": "Song", "TRACKNUMBER": "1"}),
+	}
+	p := Build(items, nil, disc)
+	if len(p.Releases) != 2 {
+		t.Fatalf("releases = %d, want 2 (Inbox mixed skipped, Src1/Src2 disambiguated)", len(p.Releases))
+	}
+	if p.Releases[0].Dest == p.Releases[1].Dest || strings.EqualFold(p.Releases[0].Dest, p.Releases[1].Dest) {
+		t.Fatalf("case-insensitive collision not disambiguated: %q vs %q", p.Releases[0].Dest, p.Releases[1].Dest)
+	}
+	foundMixed := false
+	for _, n := range p.Notes {
+		if n.Kind == "mixed_folder" && n.Path == "Inbox" {
+			foundMixed = true
+		}
+	}
+	if !foundMixed {
+		t.Errorf("missing mixed_folder note for Inbox: %+v", p.Notes)
+	}
+}
+
+func TestApplyChainsAndSwaps(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, map[string]string{
+		"album/01.flac": "one",
+		"album/02.flac": "two",
+		"swap/a.flac":   "alpha",
+		"swap/b.flac":   "beta",
+	})
+	p := &Plan{Releases: []Release{
+		{Source: "album", Dest: "album", Moves: []Move{
+			{"album/01.flac", "album/02.flac"},
+			{"album/02.flac", "album/03.flac"},
+		}},
+		{Source: "swap", Dest: "swap", Moves: []Move{
+			{"swap/a.flac", "swap/b.flac"},
+			{"swap/b.flac", "swap/a.flac"},
+		}},
+	}}
+	var log bytes.Buffer
+	n, err := Apply(root, p, &log, nil)
+	if err != nil || n != 4 {
+		t.Fatalf("Apply = %d, %v; want 4", n, err)
+	}
+	readStr := func(rel string) string {
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		return string(b)
+	}
+	if readStr("album/02.flac") != "one" || readStr("album/03.flac") != "two" {
+		t.Fatal("chain move corrupted files")
+	}
+	if readStr("swap/a.flac") != "beta" || readStr("swap/b.flac") != "alpha" {
+		t.Fatal("swap move corrupted files")
+	}
+	if _, err := Undo(root, bytes.NewReader(log.Bytes()), nil); err != nil {
+		t.Fatalf("Undo: %v", err)
+	}
+	if readStr("album/01.flac") != "one" || readStr("album/02.flac") != "two" ||
+		readStr("swap/a.flac") != "alpha" || readStr("swap/b.flac") != "beta" {
+		t.Fatal("Undo did not restore original files")
+	}
+}
+
+func TestLeanNestedAlbumIsolationAndCustomConfig(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, map[string]string{
+		"Artist/Album/01.tak":                "custom-audio",
+		"Artist/Album/Bonus/01.flac":         "bonus-audio",
+		"Artist/Album/Bonus/Scans/Front.jpg": "bonus-cover",
+		"Artist/Album/Folder.jpg":            "main-cover",
+	})
+	snap, err := Take(root, nil, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lp := PlanLeanWith(root, snap, LeanOptions{
+		AudioExts:     map[string]bool{".flac": true, ".tak": true},
+		CoverFilename: "folder.jpg",
+	})
+	if len(lp.Delete) != 0 {
+		t.Errorf("unexpected deletes (custom .tak audio or nested cover deleted?): %v", lp.Delete)
+	}
+	if len(lp.Renames) != 2 {
+		t.Fatalf("renames = %+v, want 2 (one per album)", lp.Renames)
+	}
+	if err := ApplyLean(root, lp, nil); err != nil {
+		t.Fatalf("ApplyLean: %v", err)
+	}
+	if !exists(root, "Artist/Album/folder.jpg") || !exists(root, "Artist/Album/Bonus/folder.jpg") || !exists(root, "Artist/Album/01.tak") {
+		t.Error("expected folder.jpg in both albums and custom .tak preserved")
+	}
+}
+
+func TestSnapshotBusyBinarySearchEdgeCase(t *testing.T) {
+	// '-' (45) sorts before '/' (47), so "A-B" sits between "A" and "A/sub".
+	s := &Snapshot{busy: []string{"A-B", "A/sub", "Z"}}
+	if !s.Busy("A") {
+		t.Error("Busy(A) missed A/sub when A-B intervened")
+	}
+	if s.Busy("B") {
+		t.Error("Busy(B) false positive")
+	}
+	if !s.Busy("A-B") || !s.Busy("Z") || !s.Busy(".") {
+		t.Error("Busy exact/root check failed")
 	}
 }
