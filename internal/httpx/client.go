@@ -21,34 +21,89 @@ import (
 	"github.com/nizarcan/sleeve/internal/config"
 )
 
-const maxBody = 32 << 20
+const (
+	maxBody                 = 32 << 20
+	maxBackoff              = time.Minute
+	defaultCircuitThreshold = 5
+	defaultCircuitCooldown  = 30 * time.Second
+)
+
+var (
+	ErrBodyTooLarge = errors.New("response body too large")
+	ErrCircuitOpen  = errors.New("provider circuit open")
+)
 
 // Client funnels every outbound request through one global limiter and a
 // per-provider limiter, and retries throttled or failed requests.
 type Client struct {
-	hc        *http.Client
-	ua        string
-	retries   int
-	global    *gate
-	limits    map[string]config.Limit
-	mu        sync.Mutex
-	providers map[string]*gate
-	counts    sync.Map // provider -> *atomic.Int64
+	hc               *http.Client
+	ua               string
+	retries          int
+	maxBody          int64
+	circuitThreshold int
+	circuitCooldown  time.Duration
+	global           *gate
+	limits           map[string]config.Limit
+	mu               sync.Mutex
+	providers        map[string]*gate
+	counts           sync.Map // provider -> *atomic.Int64
 }
 
 type gate struct {
-	lim   *rate.Limiter
-	sem   chan struct{}
-	mu    sync.Mutex
-	until time.Time // provider-wide pause after a 429/503
+	lim        *rate.Limiter
+	sem        chan struct{}
+	mu         sync.Mutex
+	until      time.Time // provider-wide pause after a 429/503
+	consecFail int
+	openUntil  time.Time
 }
 
 func (g *gate) pause(d time.Duration) {
+	if d <= 0 {
+		return
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if t := time.Now().Add(d); t.After(g.until) {
 		g.until = t
 	}
+}
+
+func (g *gate) paused() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return time.Now().Before(g.until)
+}
+
+func (g *gate) checkCircuit() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if time.Now().Before(g.openUntil) {
+		return ErrCircuitOpen
+	}
+	return nil
+}
+
+func (g *gate) recordSuccess() {
+	g.mu.Lock()
+	g.consecFail = 0
+	g.openUntil = time.Time{}
+	g.mu.Unlock()
+}
+
+func (g *gate) recordFailure(threshold int, cooldown time.Duration) bool {
+	if threshold <= 0 {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.consecFail++
+	if g.consecFail >= threshold {
+		g.openUntil = time.Now().Add(cooldown)
+		g.consecFail = 0
+		return true
+	}
+	return false
 }
 
 func (g *gate) wait(ctx context.Context) error {
@@ -77,21 +132,30 @@ func newGate(l config.Limit) *gate {
 }
 
 func (g *gate) enter(ctx context.Context) error {
-	if err := g.wait(ctx); err != nil {
-		return err
-	}
-	if g.sem != nil {
-		select {
-		case g.sem <- struct{}{}:
-		case <-ctx.Done():
-			return ctx.Err()
+	for {
+		if err := g.checkCircuit(); err != nil {
+			return err
 		}
+		if err := g.wait(ctx); err != nil {
+			return err
+		}
+		if g.sem != nil {
+			select {
+			case g.sem <- struct{}{}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			if g.paused() {
+				g.leave()
+				continue
+			}
+		}
+		if err := g.lim.Wait(ctx); err != nil {
+			g.leave()
+			return err
+		}
+		return nil
 	}
-	if err := g.lim.Wait(ctx); err != nil {
-		g.leave()
-		return err
-	}
-	return nil
 }
 
 func (g *gate) leave() {
@@ -101,13 +165,21 @@ func (g *gate) leave() {
 }
 
 func New(cfg config.HTTP, version string) *Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 64
+	tr.MaxIdleConnsPerHost = 8
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.TLSHandshakeTimeout = 10 * time.Second
 	return &Client{
-		hc:        &http.Client{Timeout: cfg.Timeout},
-		ua:        strings.ReplaceAll(cfg.UserAgent, "{version}", version),
-		retries:   max(cfg.Retries, 0),
-		global:    newGate(cfg.Global),
-		limits:    cfg.Providers,
-		providers: map[string]*gate{},
+		hc:               &http.Client{Timeout: cfg.Timeout, Transport: tr},
+		ua:               strings.ReplaceAll(cfg.UserAgent, "{version}", version),
+		retries:          max(cfg.Retries, 0),
+		maxBody:          maxBody,
+		circuitThreshold: defaultCircuitThreshold,
+		circuitCooldown:  defaultCircuitCooldown,
+		global:           newGate(cfg.Global),
+		limits:           cfg.Providers,
+		providers:        map[string]*gate{},
 	}
 }
 
@@ -167,6 +239,12 @@ func (c *Client) Get(ctx context.Context, provider, url string, header ...string
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			if errors.Is(err, ErrCircuitOpen) {
+				return nil, fmt.Errorf("%s: %w", provider, err)
+			}
+			if errors.Is(err, ErrBodyTooLarge) {
+				return nil, err
+			}
 			last = err
 			slog.Debug("http retry", "provider", provider, "url", url, "err", err)
 			continue
@@ -176,7 +254,11 @@ func (c *Client) Get(ctx context.Context, provider, url string, header ...string
 			slog.Debug("http retry", "provider", provider, "url", url, "status", resp.Status)
 			continue
 		}
+		p.recordSuccess()
 		return resp, nil
+	}
+	if p.recordFailure(c.circuitThreshold, c.circuitCooldown) {
+		slog.Warn("http circuit opened", "provider", provider, "cooldown", c.circuitCooldown, "err", last)
 	}
 	return nil, last
 }
@@ -207,9 +289,12 @@ func (c *Client) once(ctx context.Context, p *gate, provider, url string, header
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBody+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(body)) > c.maxBody {
+		return nil, fmt.Errorf("%s: %w (>%d bytes)", url, ErrBodyTooLarge, c.maxBody)
 	}
 	return &Response{Status: resp.StatusCode, Header: resp.Header, Body: body}, nil
 }
@@ -252,19 +337,23 @@ func isThrottle(err error) bool {
 	return errors.As(err, &ra) && (ra.Status == http.StatusTooManyRequests || ra.Status == http.StatusServiceUnavailable)
 }
 
-// backoff honors Retry-After (capped at a minute) or doubles from 1s, plus up
-// to 30% jitter so throttled workers do not retry in lockstep.
+// backoff honors Retry-After (capped at a minute) or doubles from 1s (capped
+// at a minute), plus up to 30% jitter so throttled workers do not retry in lockstep.
 func backoff(attempt int, last error) time.Duration {
-	d := time.Second << (attempt - 1)
+	shift := min(max(attempt-1, 0), 6)
+	d := min(time.Second<<shift, maxBackoff)
 	var ra *retryAfter
 	if errors.As(last, &ra) && ra.after != "" {
-		if s, err := strconv.Atoi(ra.after); err == nil {
-			d = min(time.Duration(s)*time.Second, time.Minute)
+		if s, err := strconv.Atoi(strings.TrimSpace(ra.after)); err == nil {
+			d = min(max(time.Duration(s)*time.Second, 0), maxBackoff)
 		} else if t, err := http.ParseTime(ra.after); err == nil {
-			d = min(max(time.Until(t), 0), time.Minute)
+			d = min(max(time.Until(t), 0), maxBackoff)
 		}
 	}
-	return d + time.Duration(rand.Int64N(int64(d*3/10)+1))
+	if jitter := int64(d * 3 / 10); jitter > 0 {
+		d += time.Duration(rand.Int64N(jitter + 1))
+	}
+	return d
 }
 
 func sleep(ctx context.Context, d time.Duration) error {

@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -57,5 +58,69 @@ func TestNotFoundIsStatus(t *testing.T) {
 	var v any
 	if err := c.JSON(context.Background(), "x", srv.URL, &v); !IsStatus(err, 404) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestBackoffSafety(t *testing.T) {
+	// High attempt count must not overflow or panic.
+	for _, attempt := range []int{0, 1, 10, 64, 100} {
+		d := backoff(attempt, nil)
+		if d < 0 || d > maxBackoff+maxBackoff*3/10+time.Nanosecond {
+			t.Errorf("attempt %d: backoff = %v out of bounds", attempt, d)
+		}
+	}
+	// Negative Retry-After must not panic.
+	d := backoff(1, &retryAfter{StatusError: StatusError{Status: 429}, after: "-10"})
+	if d != 0 {
+		t.Errorf("negative Retry-After: got %v, want 0", d)
+	}
+}
+
+func TestBodyTooLarge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte("0123456789ABCDEF"))
+	}))
+	defer srv.Close()
+	c := New(config.HTTP{Timeout: time.Second, Retries: 2}, "test")
+	c.maxBody = 8
+	_, err := c.Get(context.Background(), "x", srv.URL)
+	if !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("err = %v, want ErrBodyTooLarge", err)
+	}
+	if got := c.Counts(); got != "x=1" {
+		t.Errorf("oversized body was retried: %s", got)
+	}
+}
+
+func TestCircuitBreaker(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	c := New(config.HTTP{Timeout: time.Second, Retries: 0}, "test")
+	c.circuitThreshold = 3
+	c.circuitCooldown = 50 * time.Millisecond
+
+	for range 3 {
+		if _, err := c.Get(context.Background(), "down", srv.URL); err == nil {
+			t.Fatal("expected 503 error")
+		}
+	}
+	// 4th request should fail fast without hitting the server.
+	_, err := c.Get(context.Background(), "down", srv.URL)
+	if !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("4th err = %v, want ErrCircuitOpen", err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("hits = %d, want 3", hits.Load())
+	}
+	// After cooldown, requests pass through again.
+	time.Sleep(60 * time.Millisecond)
+	_, _ = c.Get(context.Background(), "down", srv.URL)
+	if hits.Load() != 4 {
+		t.Fatalf("after cooldown hits = %d, want 4", hits.Load())
 	}
 }
