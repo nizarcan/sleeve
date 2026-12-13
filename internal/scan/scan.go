@@ -6,12 +6,13 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"go.senan.xyz/taglib"
@@ -19,6 +20,7 @@ import (
 	"github.com/nizarcan/sleeve/internal/config"
 	"github.com/nizarcan/sleeve/internal/library"
 	"github.com/nizarcan/sleeve/internal/progress"
+	"github.com/nizarcan/sleeve/internal/worker"
 )
 
 type Options struct {
@@ -48,13 +50,9 @@ func Run(ctx context.Context, cfg *config.Config, db *library.DB, opt Options) (
 		return res, fmt.Errorf("library directory %s is unavailable", root)
 	}
 
-	known, err := db.Items()
+	byPath, err := db.ScanIndex()
 	if err != nil {
 		return res, err
-	}
-	byPath := make(map[string]*library.Item, len(known))
-	for _, it := range known {
-		byPath[it.Path] = it
 	}
 
 	files, err := walk(ctx, root, cfg.Scan)
@@ -67,7 +65,7 @@ func Run(ctx context.Context, cfg *config.Config, db *library.DB, opt Options) (
 	seen := make(map[string]bool, len(files))
 	for _, f := range files {
 		seen[f.rel] = true
-		if old := byPath[f.rel]; old != nil && !opt.Full && old.Mtime == f.mtime && old.Size == f.size {
+		if old, ok := byPath[f.rel]; ok && !opt.Full && old.Mtime == f.mtime && old.Size == f.size {
 			res.Unchanged++
 			continue
 		}
@@ -92,29 +90,13 @@ func Run(ctx context.Context, cfg *config.Config, db *library.DB, opt Options) (
 		}
 	}
 
-	results := make(chan *library.Item)
-	jobs := make(chan found)
-	var wg sync.WaitGroup
-	for range cfg.Workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for f := range jobs {
-				results <- read(root, f)
-			}
-		}()
+	if len(todo) == 0 && len(gone) == 0 {
+		return res, nil
 	}
-	go func() {
-		defer close(jobs)
-		for _, f := range todo {
-			select {
-			case jobs <- f:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-	go func() { wg.Wait(); close(results) }()
+
+	results := worker.Map(ctx, cfg.Workers, todo, func(f found) *library.Item {
+		return read(root, f)
+	})
 
 	tx, err := db.Begin()
 	if err != nil {
@@ -122,7 +104,7 @@ func Run(ctx context.Context, cfg *config.Config, db *library.DB, opt Options) (
 	}
 	defer func() {
 		if tx != nil {
-			tx.Rollback()
+			_ = tx.Rollback()
 		}
 	}()
 	pending := 0
@@ -143,7 +125,7 @@ func Run(ctx context.Context, cfg *config.Config, db *library.DB, opt Options) (
 			res.Errors++
 			slog.Warn("unreadable", "path", it.Path, "err", it.Error)
 		}
-		if byPath[it.Path] == nil {
+		if _, ok := byPath[it.Path]; !ok {
 			res.New++
 			newDirs[path.Dir(it.Path)]++
 		} else {
@@ -177,30 +159,14 @@ func Run(ctx context.Context, cfg *config.Config, db *library.DB, opt Options) (
 	}
 	tx = nil
 
-	dirs := make([]string, 0, len(newDirs))
-	for d := range newDirs {
-		dirs = append(dirs, d)
-	}
-	sort.Strings(dirs)
-	for _, d := range dirs {
+	for _, d := range slices.Sorted(maps.Keys(newDirs)) {
 		slog.Info("added", "dir", d, "tracks", newDirs[d])
 	}
 	return res, nil
 }
 
 func walk(ctx context.Context, root string, sc config.Scan) ([]found, error) {
-	exts := map[string]bool{}
-	for _, e := range sc.Extensions {
-		exts["."+strings.ToLower(strings.TrimPrefix(e, "."))] = true
-	}
-	ignored := func(name string) bool {
-		for _, p := range sc.Ignore {
-			if ok, _ := filepath.Match(p, name); ok {
-				return true
-			}
-		}
-		return false
-	}
+	exts := sc.AudioExtSet()
 	var out []found
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -216,7 +182,7 @@ func walk(ctx context.Context, root string, sc config.Scan) ([]found, error) {
 		if p == root {
 			return nil
 		}
-		if ignored(d.Name()) {
+		if sc.Ignored(d.Name()) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -229,7 +195,10 @@ func walk(ctx context.Context, root string, sc config.Scan) ([]found, error) {
 		if err != nil || !info.Mode().IsRegular() {
 			return nil
 		}
-		rel, _ := filepath.Rel(root, p)
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return nil
+		}
 		out = append(out, found{rel: filepath.ToSlash(rel), mtime: info.ModTime().UnixNano(), size: info.Size()})
 		return nil
 	})
