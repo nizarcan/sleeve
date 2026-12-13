@@ -7,12 +7,16 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 )
+
+const maxResponseBytes = 4 << 20
 
 type Client struct {
 	base, user, password string
@@ -22,8 +26,20 @@ type Client struct {
 }
 
 func New(base, user, password string) *Client {
-	return &Client{base: strings.TrimRight(base, "/"), user: user, password: password,
-		hc: &http.Client{Timeout: 30 * time.Second}, Poll: 2 * time.Second}
+	return &Client{
+		base:     strings.TrimRight(base, "/"),
+		user:     user,
+		password: password,
+		hc:       &http.Client{Timeout: 30 * time.Second},
+		Poll:     2 * time.Second,
+	}
+}
+
+func (c *Client) pollInterval() time.Duration {
+	if c.Poll <= 0 {
+		return 2 * time.Second
+	}
+	return c.Poll
 }
 
 type Status struct {
@@ -34,20 +50,27 @@ type Status struct {
 
 func (c *Client) call(ctx context.Context, method string, extra url.Values) (*Status, error) {
 	salt := make([]byte, 8)
-	rand.Read(salt)
+	_, _ = rand.Read(salt)
 	s := hex.EncodeToString(salt)
 	sum := md5.Sum([]byte(c.password + s))
-	q := url.Values{"u": {c.user}, "t": {hex.EncodeToString(sum[:])}, "s": {s}, "v": {"1.16.1"}, "c": {"sleeve"}, "f": {"json"}}
+	q := url.Values{
+		"u": {c.user},
+		"t": {hex.EncodeToString(sum[:])},
+		"s": {s},
+		"v": {"1.16.1"},
+		"c": {"sleeve"},
+		"f": {"json"},
+	}
 	for k, v := range extra {
 		q[k] = v
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/rest/"+method+"?"+q.Encode(), nil)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeErr(err)
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeErr(err)
 	}
 	defer resp.Body.Close()
 	var body struct {
@@ -59,7 +82,7 @@ func (c *Client) call(ctx context.Context, method string, extra url.Values) (*St
 			} `json:"error"`
 		} `json:"subsonic-response"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&body); err != nil {
 		return nil, fmt.Errorf("navidrome %s: HTTP %d: %w", method, resp.StatusCode, err)
 	}
 	if body.R.Status != "ok" {
@@ -75,18 +98,33 @@ func (c *Client) call(ctx context.Context, method string, extra url.Values) (*St
 	return body.R.Scan, nil
 }
 
+// sanitizeErr strips query parameters from url.Error so Subsonic auth tokens
+// and salts never leak into log output.
+func sanitizeErr(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		if u, perr := url.Parse(ue.URL); perr == nil {
+			u.RawQuery = ""
+			return &url.Error{Op: ue.Op, URL: u.String(), Err: ue.Err}
+		}
+	}
+	return err
+}
+
 func (c *Client) Status(ctx context.Context) (*Status, error) {
 	return c.call(ctx, "getScanStatus", nil)
 }
 
 func (c *Client) waitIdle(ctx context.Context) (*Status, error) {
+	tick := time.NewTicker(c.pollInterval())
+	defer tick.Stop()
 	for {
 		st, err := c.Status(ctx)
 		if err != nil || !st.Scanning {
 			return st, err
 		}
 		select {
-		case <-time.After(c.Poll):
+		case <-tick.C:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -105,9 +143,13 @@ func (c *Client) Scan(ctx context.Context) (*Status, error) {
 	if _, err := c.call(ctx, "startScan", url.Values{"fullScan": {"false"}}); err != nil {
 		return nil, err
 	}
+	tick := time.NewTicker(c.pollInterval())
+	defer tick.Stop()
+	sawScanning := false
+	idlePolls := 0
 	for {
 		select {
-		case <-time.After(c.Poll):
+		case <-tick.C:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -115,7 +157,16 @@ func (c *Client) Scan(ctx context.Context) (*Status, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !st.Scanning && st.LastScan != before.LastScan {
+		if st.Scanning {
+			sawScanning = true
+			idlePolls = 0
+			continue
+		}
+		if st.LastScan != before.LastScan || sawScanning {
+			return st, nil
+		}
+		idlePolls++
+		if idlePolls >= 2 {
 			return st, nil
 		}
 	}
