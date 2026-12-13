@@ -85,11 +85,37 @@ func Clean(name string) string {
 var (
 	defaultAudioExt = config.Default().Scan.AudioExtSet()
 	// Files that move with a release; everything else is left for Lean.
-	carryExt   = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".webp": true, ".cue": true}
-	groupRe    = regexp.MustCompile(`[(\[{]([^()\[\]{}]+)[)\]}]`)
-	notEdition = regexp.MustCompile(`(?i)^(\d{4}([-–, ]+\d{4})?|.*\b(flac|mp3|aac|alac|wav|web|cd|vinyl|lp|hi-?res|mqa|tidal|atmos|e-ac-3|pmedia)\b.*` +
+	carryExt      = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".webp": true, ".cue": true}
+	groupRe       = regexp.MustCompile(`[(\[{]([^()\[\]{}]+)[)\]}]`)
+	trackPrefixRe = regexp.MustCompile(`^(?:(\d+)-)?(\d+)\s*(?:-\s*|\.\s+)`)
+	notEdition    = regexp.MustCompile(`(?i)^(\d{4}([-–, ]+\d{4})?|.*\b(flac|mp3|aac|alac|wav|web|cd|vinyl|lp|hi-?res|mqa|tidal|atmos|e-ac-3|pmedia)\b.*` +
 		`|.*\d+\s*(bit|khz)\b.*|\d+([-_/,.]\d+)+|\d{3}|\{.*|[\d\s,-]+|e|m)$`)
 )
+
+// stripTrackPrefix removes a single leading track (and optional disc) prefix
+// matching the track's own numbers from a fallback filename stem, so reruns
+// never repeatedly prepend "NN - " when a track has no TITLE tag.
+func stripTrackPrefix(stem string, disc, track int) string {
+	m := trackPrefixRe.FindStringSubmatchIndex(stem)
+	if m == nil {
+		return stem
+	}
+	if m[2] != -1 {
+		d, err := strconv.Atoi(stem[m[2]:m[3]])
+		if err != nil || d != max(disc, 1) {
+			return stem
+		}
+	}
+	n, err := strconv.Atoi(stem[m[4]:m[5]])
+	if err != nil || n != track {
+		return stem
+	}
+	rest := strings.TrimSpace(stem[m[1]:])
+	if rest == "" {
+		return stem
+	}
+	return rest
+}
 
 func ext(p string) string { return strings.ToLower(path.Ext(p)) }
 
@@ -128,6 +154,7 @@ func formatTag(tracks []*library.Item) string {
 type BuildOptions struct {
 	Disc      *regexp.Regexp
 	AudioExts map[string]bool // nil uses config.Default().Scan.AudioExtSet()
+	Rips      map[string]bool // unsplit single-file rip folders to leave in place
 }
 
 type candidate struct {
@@ -208,12 +235,30 @@ func BuildWith(items []*library.Item, files []string, opt BuildOptions) *Plan {
 		releases[best][k] = append(releases[best][k], it)
 	}
 
-	// Drop folders containing multiple distinct albums rather than silently
-	// merging unrelated albums into one folder.
+	// Drop folders containing multiple distinct albums or an unsplit CUE rip
+	// rather than merging unrelated albums or breaking a rip awaiting sleeve split.
+	hasRip := func(rel string) bool {
+		if len(opt.Rips) == 0 {
+			return false
+		}
+		if opt.Rips[rel] {
+			return true
+		}
+		for r := range opt.Rips {
+			if strings.HasPrefix(r, rel+"/") || strings.HasPrefix(rel, r+"/") {
+				return true
+			}
+		}
+		return false
+	}
 	allSources := slices.Sorted(maps.Keys(releases))
 	var sources []string
 	liveReleases := make(map[string]bool, len(allSources))
 	for _, rel := range allSources {
+		if hasRip(rel) {
+			p.Notes = append(p.Notes, Note{"unsplit_rip", rel})
+			continue
+		}
 		if len(releases[rel]) > 1 {
 			p.Notes = append(p.Notes, Note{"mixed_folder", rel})
 			continue
@@ -349,9 +394,13 @@ func BuildWith(items []*library.Item, files []string, opt BuildOptions) *Plan {
 		for i, t := range tracks {
 			d, _ := t.Disc()
 			n, _ := t.Track()
+			curStem := strings.TrimSuffix(path.Base(t.Path), path.Ext(t.Path))
 			title := name(t.Title(), t)
 			if title == "" {
-				title = strings.TrimSuffix(path.Base(t.Path), path.Ext(t.Path))
+				title = curStem
+				if n > 0 {
+					title = stripTrackPrefix(title, d, n)
+				}
 			}
 			s := Clean(title)
 			if n > 0 {
@@ -360,7 +409,6 @@ func BuildWith(items []*library.Item, files []string, opt BuildOptions) *Plan {
 					s = fmt.Sprintf("%d-%s", max(d, 1), s)
 				}
 			}
-			curStem := strings.TrimSuffix(path.Base(t.Path), path.Ext(t.Path))
 			entries[i] = trackEntry{item: t, disc: d, track: n, stem: s, holdsPlain: curStem == s}
 		}
 		// A track already holding its plain name keeps it and IDs break ties,

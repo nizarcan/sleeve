@@ -430,3 +430,79 @@ func TestSnapshotBusyBinarySearchEdgeCase(t *testing.T) {
 		t.Error("Busy exact/root check failed")
 	}
 }
+
+func TestBuildSkipsUnsplitRips(t *testing.T) {
+	items := []*library.Item{
+		item(1, "Athena - Holigan/Athena - Holigan.flac", tags{"ARTIST": "Marilyn Manson", "ALBUM": "The Beautiful People", "DATE": "1997", "TITLE": "Holigan"}),
+		item(2, "MultiRip/CD1/disc1.flac", tags{"ARTIST": "Band", "ALBUM": "Live", "DATE": "2005", "TITLE": "Disc 1"}),
+		item(3, "Normal/01.flac", tags{"ALBUMARTIST": "Normal", "ALBUM": "Record", "DATE": "2020", "TITLE": "Track", "TRACKNUMBER": "1"}),
+	}
+	files := []string{
+		"Athena - Holigan/Athena - Holigan.cue",
+		"Athena - Holigan/Athena - Holigan.flac",
+		"MultiRip/CD1/disc1.cue",
+		"MultiRip/CD1/disc1.flac",
+		"Normal/01.flac",
+	}
+	p := BuildWith(items, files, BuildOptions{
+		Disc: disc,
+		Rips: map[string]bool{
+			"Athena - Holigan": true,
+			"MultiRip/CD1":     true,
+		},
+	})
+	got := moves(p)
+	if len(got) != 1 || got["Normal/01.flac"] != "Normal/Record (2020)/01 - Track.flac" {
+		t.Fatalf("unexpected moves: %+v", got)
+	}
+	notes := map[string]string{}
+	for _, n := range p.Notes {
+		notes[n.Path] = n.Kind
+	}
+	for _, want := range []string{"Athena - Holigan", "MultiRip"} {
+		if notes[want] != "unsplit_rip" {
+			t.Errorf("note[%q] = %q, want unsplit_rip", want, notes[want])
+		}
+	}
+}
+
+func TestBuildEmptyTitleIdempotent(t *testing.T) {
+	items := []*library.Item{
+		item(1, "Duman/Darmaduman (2013)/06. Duman - Akibet.mp3", tags{"ALBUMARTIST": "Duman", "ALBUM": "Darmaduman", "DATE": "2013", "TRACKNUMBER": "6"}),
+		item(2, "Duman/Darmaduman (2013)/07 - Already Prefixed.mp3", tags{"ALBUMARTIST": "Duman", "ALBUM": "Darmaduman", "DATE": "2013", "TRACKNUMBER": "7"}),
+		item(3, "Duman/Darmaduman (2013)/1000 In The Eastland.mp3", tags{"ALBUMARTIST": "Duman", "ALBUM": "Darmaduman", "DATE": "2013", "TRACKNUMBER": "2"}),
+		item(4, "Duman/Darmaduman (2013)/08.mp3", tags{"ALBUMARTIST": "Duman", "ALBUM": "Darmaduman", "DATE": "2013", "TRACKNUMBER": "8"}),
+		item(5, "Multi/Album/CD1/1-01 - First.flac", tags{"ALBUMARTIST": "Multi", "ALBUM": "Album", "DATE": "2020", "DISCNUMBER": "1", "TRACKNUMBER": "1"}),
+		item(6, "Multi/Album/CD2/02. Second.flac", tags{"ALBUMARTIST": "Multi", "ALBUM": "Album", "DATE": "2020", "DISCNUMBER": "2", "TRACKNUMBER": "2"}),
+	}
+	p := Build(items, nil, disc)
+	got := moves(p)
+	want := map[string]string{
+		"Duman/Darmaduman (2013)/06. Duman - Akibet.mp3":   "Duman/Darmaduman (2013)/06 - Duman - Akibet.mp3",
+		"Duman/Darmaduman (2013)/1000 In The Eastland.mp3": "Duman/Darmaduman (2013)/02 - 1000 In The Eastland.mp3",
+		"Duman/Darmaduman (2013)/08.mp3":                   "Duman/Darmaduman (2013)/08 - 08.mp3",
+		"Multi/Album/CD1/1-01 - First.flac":                "Multi/Album (2020)/1-01 - First.flac",
+		"Multi/Album/CD2/02. Second.flac":                  "Multi/Album (2020)/2-02 - Second.flac",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d moves %+v, want %d %+v", len(got), got, len(want), want)
+	}
+	for src, dst := range want {
+		if got[src] != dst {
+			t.Errorf("%s -> %q, want %q", src, got[src], dst)
+		}
+	}
+
+	// Second pass must be a complete no-op (no repeated "06 - 06 - ...").
+	var after []*library.Item
+	for _, it := range items {
+		c := *it
+		if dst, ok := got[it.Path]; ok {
+			c.Path = dst
+		}
+		after = append(after, &c)
+	}
+	if again := Build(after, nil, disc); len(again.Releases) != 0 {
+		t.Fatalf("rerun planned moves for empty-title tracks: %+v", again.Releases)
+	}
+}

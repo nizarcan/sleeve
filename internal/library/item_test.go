@@ -58,4 +58,8 @@ func TestAlbumArtistAndCompilations(t *testing.T) {
 	if got := multi.AlbumArtist(); got != "First Artist" {
 		t.Errorf("AlbumArtist(multi) = %q", got)
 	}
+	spaced := &Item{Tags: map[string][]string{"ALBUM ARTIST": {"Pentagram"}, "ARTIST": {"Pentagram & Guest"}}}
+	if got := spaced.AlbumArtist(); got != "Pentagram" {
+		t.Errorf("AlbumArtist(spaced) = %q, want Pentagram", got)
+	}
 }

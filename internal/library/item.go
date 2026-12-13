@@ -44,23 +44,25 @@ func (it *Item) Artist() string { return it.Tag("ARTIST") }
 func (it *Item) Album() string  { return it.Tag("ALBUM") }
 
 // AlbumArtist picks the primary album artist like Navidrome: the first
-// ALBUMARTISTS entry, else ALBUMARTIST (split on " feat. ", " / ", ...),
-// "Various Artists" for compilations, else the first ARTISTS/ARTIST.
+// ALBUMARTISTS entry, else ALBUMARTIST / "ALBUM ARTIST" (split on " feat. ",
+// " / ", ...), "Various Artists" for compilations, else the first ARTISTS/ARTIST.
 func (it *Item) AlbumArtist() string {
-	pick := func(multi, single string) string {
+	pick := func(multi string, singles ...string) string {
 		for _, v := range it.Tags[multi] {
 			if v = strings.TrimSpace(v); v != "" {
 				return v
 			}
 		}
-		for _, v := range it.Tags[single] {
-			if v = FirstArtist(v); v != "" {
-				return v
+		for _, single := range singles {
+			for _, v := range it.Tags[single] {
+				if v = FirstArtist(v); v != "" {
+					return v
+				}
 			}
 		}
 		return ""
 	}
-	if a := pick("ALBUMARTISTS", "ALBUMARTIST"); a != "" {
+	if a := pick("ALBUMARTISTS", "ALBUMARTIST", "ALBUM ARTIST"); a != "" {
 		return a
 	}
 	if c := it.Tag("COMPILATION"); c == "1" || strings.EqualFold(c, "true") {

@@ -135,3 +135,30 @@ func TestNavidromeAuthError(t *testing.T) {
 		t.Error("auth failure not reported")
 	}
 }
+
+func TestTidyLeavesUnsplitCueRipInPlace(t *testing.T) {
+	fakeSrv := fakeServices(t)
+	root := t.TempDir()
+	ripAudio := testlib.Track(t, root, "Athena - Holigan/Athena - Holigan.flac",
+		map[string]string{"ARTIST": "Marilyn Manson", "ALBUM": "The Beautiful People", "TITLE": "Holigan", "DATE": "1997"})
+	ripCue := filepath.Join(root, "Athena - Holigan/Athena - Holigan.cue")
+	cueBody := "PERFORMER \"Athena\"\nTITLE \"Holigan\"\nFILE \"Athena - Holigan.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Two\"\n    INDEX 01 00:01:00\n"
+	if err := os.WriteFile(ripCue, []byte(cueBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := newApp(t, root)
+	attachServices(a, fakeSrv)
+	ctx := context.Background()
+	if err := cmdTidy(ctx, a, []string{"--apply"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{ripAudio, ripCue} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("unsplit rip file %s was moved or deleted: %v", filepath.Base(p), err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "Marilyn Manson")); !os.IsNotExist(err) {
+		t.Error("tidy moved unsplit cue rip into target folder")
+	}
+}

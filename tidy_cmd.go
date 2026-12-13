@@ -80,10 +80,12 @@ func planTidy(a *app, items []*library.Item, settle time.Duration, lean bool) (*
 		return nil, err
 	}
 	audioExts := a.cfg.Scan.AudioExtSet()
+	rips := tidy.UnsplitRips(a.cfg.Directory, snap, audioExts)
 	run := &tidyRun{}
 	run.plan, run.waiting = tidy.BuildWith(items, snap.Paths(), tidy.BuildOptions{
 		Disc:      a.disc,
 		AudioExts: audioExts,
+		Rips:      rips,
 	}).Settled(snap)
 	if lean {
 		run.lean = tidy.PlanLeanWith(a.cfg.Directory, snap, tidy.LeanOptions{

@@ -258,21 +258,14 @@ func PlanLean(root string, snap *Snapshot, keep []string) *LeanPlan {
 	return PlanLeanWith(root, snap, LeanOptions{Keep: keep})
 }
 
-// PlanLeanWith is like PlanLean with explicit audio extensions and target cover filename.
-func PlanLeanWith(root string, snap *Snapshot, opt LeanOptions) *LeanPlan {
-	audioExt := opt.AudioExts
+// UnsplitRips returns folders containing a .cue sheet with more TRACK entries
+// than audio files in that folder. Both BuildWith and PlanLeanWith skip these
+// so single-file rips are left untouched for sleeve split.
+func UnsplitRips(root string, snap *Snapshot, audioExt map[string]bool) map[string]bool {
 	if len(audioExt) == 0 {
 		audioExt = defaultAudioExt
 	}
-	coverFilename := opt.CoverFilename
-	if coverFilename == "" {
-		coverFilename = "cover.jpg"
-	}
-	coverStem := strings.ToLower(strings.TrimSuffix(coverFilename, path.Ext(coverFilename)))
-
 	files := snap.files
-	lp := &LeanPlan{}
-
 	nAudio := map[string]int{}
 	for _, f := range files {
 		if audioExt[ext(f.rel)] {
@@ -289,6 +282,25 @@ func PlanLeanWith(root string, snap *Snapshot, opt LeanOptions) *LeanPlan {
 			rips[path.Dir(f.rel)] = true
 		}
 	}
+	return rips
+}
+
+// PlanLeanWith is like PlanLean with explicit audio extensions and target cover filename.
+func PlanLeanWith(root string, snap *Snapshot, opt LeanOptions) *LeanPlan {
+	audioExt := opt.AudioExts
+	if len(audioExt) == 0 {
+		audioExt = defaultAudioExt
+	}
+	coverFilename := opt.CoverFilename
+	if coverFilename == "" {
+		coverFilename = "cover.jpg"
+	}
+	coverStem := strings.ToLower(strings.TrimSuffix(coverFilename, path.Ext(coverFilename)))
+
+	files := snap.files
+	lp := &LeanPlan{}
+
+	rips := UnsplitRips(root, snap, audioExt)
 	lp.Rips = sortedKeys(rips)
 
 	// Walk parent directories instead of scanning all rips for every file (O(depth)).
