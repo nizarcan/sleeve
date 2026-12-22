@@ -63,6 +63,22 @@ When `navidrome.url` is configured, `tidy --apply` and `tidy --undo` bracket fil
   }
   ```
 
+## Stripping embedded artwork (`sleeve strip-embedded`)
+
+Albums that `art` leaves alone because every track embeds the same cover (see `art.skip_embedded`) can be converted to one sidecar manually:
+
+```sh
+sleeve strip-embedded 'album:Example Album'                              # dry run: print the plan
+sleeve strip-embedded --apply 'album:Example Album'                      # write cover.jpg and compact art
+sleeve strip-embedded --compact-padding --apply 'album:Example Album'    # also repair padding-only tracks
+```
+
+- **Manual only:** never triggered by `watch`, `run`, `scan`, `art`, or any config key.
+- **Safe ordering:** an existing sidecar is kept byte-for-byte. When an album has none, the first embedded image is validated and bounded using the `art` settings and written atomically with `art.filename` before any track is touched. If extraction/preparation/write fails, no audio file in that album is modified; if no track embeds art, the album is skipped (unless `--compact-padding` is explicitly used on an album with a sidecar).
+- **Real compaction:** audio streams/payloads are never re-encoded; FLAC removes `PICTURE` and `PADDING` blocks while preserving other blocks and audio frames byte-for-byte (and also compacts nonstandard leading ID3v2 prefixes before `fLaC`, removing `APIC`/`PIC` and padding while preserving non-art ID3 frames); MP3 removes ID3v2 `APIC`/`PIC` frames and trims ID3v2 padding while preserving other frames and audio bytes; M4A/MP4 removes `covr` and `free`/`skip` padding and updates `stco`/`co64` offsets when needed while preserving `mdat` payload bytes. Each rewrite uses a same-directory temp file with periodic fsync (every 8 MiB to bound dirty page cache in small containers) + rename, preserves mode/ownership where practical, verifies tags/images with taglib (plus leading ID3v2 artwork on FLAC), and fails leaving the file untouched for corrupt/unsupported layouts. Supported formats are FLAC (including leading ID3v2 prefixes), MP3 (ID3v2), and M4A/MP4.
+- **Padding repair (`--compact-padding`):** normal mode only affects tracks with embedded images. Pass `--compact-padding` (with `--apply` to write) to compact tracks that already lack images. Those no-image tracks are only touched when the album has a sidecar (existing, or extracted in the same run from an album with embedded art); albums with neither embedded art nor a sidecar are skipped. Dry-run predicts exact reclaimed bytes and is idempotent.
+- **Index and counts:** rewritten tracks have their SQLite `mtime`, `size`, and `images` updated immediately so a scan is not required; album art status catches up on the next `art`/`run`/`watch` pass. The command is idempotent and logs a summary with `albums`, `existing_sidecar`, `extracted`, `tracks`, `compacted`, `images`, `image_bytes`, `reclaimed_bytes`, `skipped`, and `errors`; `reclaimed_bytes` is the exact audio-file size reduction (cover sidecars excluded) and matches between dry run and apply.
+
 ## CUE splitting (`sleeve split`)
 
 Single-file lossless rips (`.flac`, `.wav`, `.ape`, `.wv`, `.tta`, `.aiff`) with a `.cue` sheet are skipped by `tidy` lean so they are never broken. To split one:

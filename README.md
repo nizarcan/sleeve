@@ -2,7 +2,7 @@
 
 Music library maintenance for people who do not want a tool rewriting their audio files.
 
-Sleeve keeps an incremental SQLite index of your tags, writes cover art and synced `.lrc` sidecars, organizes releases into a clean folder layout, splits single-file CUE rips with PCM verification, and answers beets-style queries. Audio files are never modified.
+Sleeve keeps an incremental SQLite index of your tags, writes cover art and synced `.lrc` sidecars, organizes releases into a clean folder layout, splits single-file CUE rips with PCM verification, and answers beets-style queries. Audio streams are never re-encoded. The only opt-in metadata edit is the manual `strip-embedded --apply` command, which removes redundant embedded cover art and compacts metadata padding once a sidecar exists (or repairs padding with `--compact-padding`), including nonstandard leading ID3v2 artwork on FLAC files.
 
 ```sh
 brew install nizarcan/tap/sleeve
@@ -29,6 +29,12 @@ sleeve dupes -a
 sleeve tidy
 sleeve tidy --apply
 sleeve tidy --undo /state/tidy/undo-20260101T000000Z-1234.jsonl
+
+# Strip embedded cover art and reclaim metadata padding (manual, dry run by default)
+sleeve strip-embedded
+sleeve strip-embedded --apply 'album:Example Album'
+# Repair padding/free bloat on albums that already have a cover sidecar
+sleeve strip-embedded --compact-padding --apply 'album:Example Album'
 
 # Split a single-file rip into verified FLAC tracks
 sleeve split "Inbox/Artist - Album [FLAC]" --originals /originals

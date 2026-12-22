@@ -44,6 +44,17 @@ func (w *Writer) RenameItem(from, to string) error {
 	})
 }
 
+// SetItemFileState updates cached file stats after a metadata-only rewrite
+// that preserves tags (such as strip-embedded), so the next scan treats the
+// file as unchanged instead of re-reading it.
+func (w *Writer) SetItemFileState(path string, mtime, size int64, images int) error {
+	return w.add(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE items SET mtime = ?, size = ?, images = ?, scanned_at = ? WHERE path = ?`,
+			mtime, size, images, time.Now().Unix(), path)
+		return err
+	})
+}
+
 // RenameAlbumDir moves art state along with an album folder.
 func (w *Writer) RenameAlbumDir(from, to string) error {
 	return w.add(func(tx *sql.Tx) error {

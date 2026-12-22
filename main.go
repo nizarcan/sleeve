@@ -41,6 +41,10 @@ commands:
   lyrics   write .lrc lyrics next to tracks that have none
   tidy     rename into <Album Artist>/<Album> (<Year>)/NN - Title, drop extras
            (dry run; --apply to act, --undo FILE to revert)
+  strip-embedded
+           write a missing cover.jpg from embedded art, compact metadata to
+           remove embedded images and padding (dry run; --apply to act;
+           --compact-padding also compacts tracks that already lack images)
   split    split a single-file rip by its cue sheet (needs ffmpeg);
            without DIR, list unsplit rips
   ls       list items (-a albums) with -f '$albumartist - $album'
@@ -104,7 +108,7 @@ func run() int {
 	commands := map[string]func(context.Context, *app, []string) error{
 		"run": cmdRun, "scan": cmdScan, "art": cmdArt, "lyrics": cmdLyrics,
 		"ls": cmdList, "stats": cmdStats, "missing": cmdMissing, "dupes": cmdDupes,
-		"tidy": cmdTidy, "split": cmdSplit, "watch": cmdWatch,
+		"tidy": cmdTidy, "strip-embedded": cmdStripEmbedded, "split": cmdSplit, "watch": cmdWatch,
 	}
 
 	cfg, err := config.Load(*cfgPath)
